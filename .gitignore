@@ -1,0 +1,10 @@
+# uv-managed virtualenv
+.venv/
+__pycache__/
+*.pyc
+
+# Vendor material, not ours to redistribute:
+# the Sony AS-DT1 SDK (77 MB) and the prebuilt 2.0.0 viewer binaries (150 MB).
+# See README for where to put the SDK.
+SDK_for_AS-DT1_Ver1.01/
+asdt1_viewer_2.0.0/

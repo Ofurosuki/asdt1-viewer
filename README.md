@@ -1,0 +1,169 @@
+# AS-DT1 viewers
+
+Simple viewers for the Sony AS-DT1 LiDAR depth sensor, built on the bundled SDK
+(`SDK_for_AS-DT1_Ver1.01/application/src`).
+
+## Setup
+
+The Sony AS-DT1 SDK is **not** included in this repository — it is Sony's to
+distribute, and the bundle is ~77 MB. Unpack it next to `viewer/` so the layout
+is:
+
+```
+.
+├── viewer/                      # this repo
+└── SDK_for_AS-DT1_Ver1.01/      # from Sony, unpacked here
+    └── application/src/API/
+```
+
+The viewers import `API.as_dt1_api_pcd` / `API.as_dt1_api_hist` from that path.
+
+Dependencies are managed with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv sync
+```
+
+Linux only: the viewers open `/dev/ttyACM*` and `/dev/video*` directly and use
+`udevadm` to tell the AS-DT1 apart from other cameras on the bus.
+
+## The two modes are exclusive
+
+The AS-DT1 runs one firmware personality at a time, and each viewer needs a
+different one:
+
+| Firmware | Transport | Data | Viewer |
+|---|---|---|---|
+| `CDC`  | serial (`/dev/ttyACM*`) | 1st/2nd peak point cloud | `asdt1_simple_viewer.py` |
+| `HIST` | UVC video (`/dev/video*`) | 144-bin raw waveform + 3 peaks | `asdt1_waveform_viewer.py` |
+
+In HIST mode a CDC port still appears, but it does **not** serve point-cloud
+captures — `com_capture_pcd()` blocks forever. Switch modes rather than
+expecting both to work at once.
+
+```bash
+uv run python viewer/asdt1_mode.py --show   # report current mode
+uv run python viewer/asdt1_mode.py hist     # -> full waveform
+uv run python viewer/asdt1_mode.py cdc      # -> point cloud
+```
+
+Switching sends `flstart <mode>` + `reboot` and waits ~8 s for USB
+re-enumeration. It is fully reversible.
+
+> The SDK's own `com_change_flstart()` is not used: it enumerates UVC devices
+> through `v4l2-ctl`, which is not installed here. The same applies to opening a
+> device by serial number, so the viewers take a port/node instead.
+
+## Point cloud viewer (CDC mode)
+
+```bash
+uv run python viewer/asdt1_simple_viewer.py
+```
+
+576 points (24x24) coloured by depth. The `near`/`far` sliders set the distance
+window the colour map is stretched over; points outside saturate at the ends.
+Cells with no return are drawn as hollow outlines.
+
+Keys: `a` auto-range, `q` quit. Options: `--port`, `--cycle`, `--max-range`.
+
+## Waveform viewer (HIST mode)
+
+```bash
+uv run python viewer/asdt1_mode.py hist
+uv run python viewer/asdt1_waveform_viewer.py
+```
+
+Left is the depth map (click a cell to select it), right is that point's full
+144-bin ToF histogram. Vertical markers show the 1st/2nd/3rd peaks the sensor
+itself reported, placed by their radial distance; a grey line marks the ambient
+light level. Use `l` for a log vertical scale — the return pulse otherwise
+dwarfs the noise floor.
+
+The window is resizable — the depth map, plot, and sliders all rescale with it.
+
+Three sliders: `near`/`far` set the depth-colour window, and `range` sets how
+many of the 144 bins the plot spans. Narrowing `range` zooms into the near bins,
+which is how you see the shape of a return pulse; its label shows the distance
+the window covers.
+
+Keys: click select, `l` log scale, `a` auto-range, `q` quit.
+Options: `--node`, `--flmode`, `--max-range`, `--interval`.
+
+### Frame rate
+
+A freshly booted HIST device free-runs at **500 ms per frame (2 fps)** until the
+UVC `fsync` control is written. The viewer sets it on startup, so it runs at
+30 fps; `--interval` changes it:
+
+| `--interval` | Measurement interval | fps |
+|---|---|---|
+| `0` | 1000 ms | 1 |
+| `-1` | 500 ms | 2 |
+| `-3` | 125 ms | 8 |
+| `-5` (default) | 31.25 ms | 30 |
+
+The setting sticks in the device until the next mode switch, so a slow rate can
+outlive the process that set it. If capture seems stuck at an odd rate, pass
+`--interval` explicitly rather than assuming the device is idle.
+
+### Row order
+
+Banks are interleaved across the image rather than laid out in scanline order:
+bank 0's measurement points 0-23 form one row, but its points 24-47 land 12
+rows away. `_MPDATATBL[linear mp index]` gives the presentation position and is
+the mapping to use. Its inverse, `_xyDataTbl`, produces an image where every
+other row repeats the one two above it.
+
+### Waveform data layout
+
+Each measurement point is a 672-byte record (API manual p.28): 144 bins of
+`unsigned 18.0` counts, then noise level and three peaks
+(radial / X / Y / Z / height / err, `19.2` fixed point in mm). A frame is
+`banks x 33600` bytes and starts with the EBD magic `0xA500AA0A`.
+
+Bin width depends on the range mode, and the viewer converts it to distance with
+`c/2`:
+
+| Range mode | Bin interval | Distance per bin |
+|---|---|---|
+| 30MSTD / 30M15F / 30M30F | 1.67 ns | 250.3 mm |
+| 40M | 2.22 ns | 332.8 mm |
+| 20M | 1.11 ns | 166.4 mm |
+
+Pass `--flmode` if the device is not in the default `30mstd`, otherwise the
+distance axis will be mislabelled.
+
+### Where the peak markers come from, and the bin-zero offset
+
+The P1/P2/P3 markers are **not** derived from the bins. They are the sensor's
+own ranging result, read straight out of the "nth Peak radial" field at word
+offsets 150 / 156 / 162 of each record. The bins are the raw evidence; the peak
+fields are the on-chip estimate computed from it.
+
+Bin 0 is **not** distance zero. The histogram starts before the ranging origin,
+so placing a marker at `radial / mm_per_bin` lands it ~5 bins (~1.27 m) short of
+the pulse it describes. Measured on this unit against the sensor's own radial
+field, over 1830 strong near-field returns:
+
+```
+offset = 5.067 bins, std 0.085      (documented slope held fixed)
+free fit: 243.1 mm/bin, zero crossing at bin 4.98
+```
+
+Two independent methods agree on ~5.0 bins, and the fitted slope is within 3% of
+the documented 250.33 mm/bin, so the interval in the manual is right and the
+discrepancy is purely this start offset. The viewer applies
+
+```
+distance_mm = (bin - 5.07) * mm_per_bin
+```
+
+to both the x-axis and the marker positions, which is why the axis starts
+slightly negative. The manual does not document the constant — it was measured
+here, so treat it as calibrated for this unit and adjust with `--bin-offset` if
+your device or range mode differs.
+
+## Permissions
+
+The CDC port needs the `dialout` group. The UVC node is normally granted to the
+logged-in user by a udev ACL; if not, add yourself to `video`.

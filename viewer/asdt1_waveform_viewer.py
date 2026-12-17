@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AS-DT1 full-waveform (histogram) viewer.
+
+Requires the device in HIST mode:  uv run python viewer/asdt1_mode.py hist
+
+Left  : 24x24 depth map, coloured by the near/far sliders. Click a cell to select it.
+Right : the 144-bin ToF histogram for the selected measurement point, with the
+        peaks the sensor itself reported marked on the time axis.
+
+  uv run python viewer/asdt1_waveform_viewer.py
+"""
+import argparse
+import glob
+import os
+import subprocess
+import sys
+
+import cv2
+import numpy as np
+import pygame
+
+GRID = 24
+N_POINTS = GRID * GRID
+N_BINS = 144
+REC_STRIDE = 672          # bytes per measurement point
+BANK_STRIDE = 33600       # bytes per bank
+MP_PER_BANK = 48
+EBD_MAGIC = 0xA500AA0A
+
+# word offsets inside a measurement-point record (see API manual p.28)
+OFF_NOISE = 149
+OFF_P1_RADIAL, OFF_P1_X, OFF_P1_Y, OFF_P1_Z, OFF_P1_H, OFF_P1_ERR = 150, 151, 152, 153, 154, 155
+OFF_P2_RADIAL, OFF_P2_H, OFF_P2_ERR = 156, 160, 161
+OFF_P3_RADIAL, OFF_P3_H, OFF_P3_ERR = 162, 166, 167
+
+# bin interval depends on the range mode; c/2 converts round-trip time to distance
+BIN_NS = {"30mstd": 1.67, "30m15f": 1.67, "30m30f": 1.67, "40m": 2.22, "20m": 1.11}
+C_MM_PER_NS = 299.792458
+# Bin 0 is not distance zero: the histogram starts before the ranging origin
+# (laser emission + internal delay). Measured against the sensor's own "nth Peak
+# radial" field over 1830 strong near-field returns: 5.067 bins, std 0.085
+# (a free slope+intercept fit independently put the zero crossing at 4.98).
+# The manual does not document this value; override with --bin-offset.
+BIN_ZERO_OFFSET = 5.07
+
+MARGIN = 16
+PANEL_H = 160          # slider strip below the map
+STATUS_H = 30
+MIN_CELL = 8
+WIN_W = 1160           # initial size; the window is resizable
+WIN_H = 690
+MIN_W, MIN_H = 760, 460
+
+BG = (18, 18, 22)
+FG = (228, 228, 232)
+DIM = (120, 120, 132)
+ACCENT = (90, 170, 255)
+INVALID = (60, 60, 68)
+PEAK_COLS = [(255, 96, 96), (255, 190, 60), (120, 220, 140)]
+
+SDK_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "..", "SDK_for_AS-DT1_Ver1.01", "application", "src")
+sys.path.insert(0, os.path.normpath(SDK_SRC))
+from API.as_dt1_api_pcd import as_dt1_api_pcd  # noqa: E402
+from API.as_dt1_api_hist import as_dt1_api_hist  # noqa: E402
+
+
+def turbo(t):
+    t = float(np.clip(t, 0.0, 1.0))
+    r = 34.61 + t * (1172.33 + t * (-10793.56 + t * (33300.12 + t * (-38394.49 + t * 14825.05))))
+    g = 23.31 + t * (557.33 + t * (1225.33 + t * (-3574.96 + t * (1073.77 + t * 707.56))))
+    b = 27.2 + t * (3211.1 + t * (-15327.97 + t * (27814.0 + t * (-22569.18 + t * 6838.66))))
+    return (int(np.clip(r, 0, 255)), int(np.clip(g, 0, 255)), int(np.clip(b, 0, 255)))
+
+
+TURBO_LUT = [turbo(i / 255.0) for i in range(256)]
+
+
+def find_uvc_node():
+    for node in sorted(glob.glob("/dev/video*")):
+        try:
+            out = subprocess.run(["udevadm", "info", "--query=property", "-n", node],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            continue
+        if ("ID_VENDOR_ID=054c" in out and "ID_MODEL_ID=0fc4" in out
+                and "ID_V4L_CAPABILITIES=:capture:" in out):
+            return node
+    return None
+
+
+class HistFrame:
+    """Decodes one raw UVC frame into bins / peaks, laid out as the 24x24 image."""
+
+    def __init__(self, api_hist):
+        # _MPDATATBL[linear mp index] -> position in the 24x24 presentation grid.
+        # Banks are interleaved across the image (bank0 mp0-23 is one row, the
+        # next 24 land 12 rows away), so the raw order is not scanline order.
+        # _xyDataTbl is the inverse table and gives an interleaved image here.
+        self.xy_tbl = np.asarray(api_hist._MPDATATBL)
+        self.bins = np.zeros((N_POINTS, N_BINS), np.int64)
+        self.noise = np.zeros(N_POINTS)
+        self.peaks = np.zeros((N_POINTS, 3, 3))   # [pt][peak][radial_mm, height, err]
+        self.z = np.zeros(N_POINTS)
+        self.ebd_ok = False
+
+    def update(self, d, numbank):
+        ebd = int(d[3]) << 24 | int(d[2]) << 16 | int(d[1]) << 8 | int(d[0])
+        self.ebd_ok = (ebd == EBD_MAGIC)
+        for bank in range(numbank):
+            for mp in range(MP_PER_BANK):
+                o = bank * BANK_STRIDE + REC_STRIDE * (mp + 2)
+                idx = self.xy_tbl[bank * MP_PER_BANK + mp]
+                w = d[o:o + N_BINS * 4].reshape(N_BINS, 4).astype(np.uint32)
+                self.bins[idx] = (w[:, 0] | w[:, 1] << 8 | w[:, 2] << 16 | w[:, 3] << 24) & 0x3FFFF
+                self.noise[idx] = self._u(d, o + OFF_NOISE * 4) / 4.0
+                for k, (ro, ho, eo) in enumerate((
+                        (OFF_P1_RADIAL, OFF_P1_H, OFF_P1_ERR),
+                        (OFF_P2_RADIAL, OFF_P2_H, OFF_P2_ERR),
+                        (OFF_P3_RADIAL, OFF_P3_H, OFF_P3_ERR))):
+                    self.peaks[idx, k] = (self._u(d, o + ro * 4) / 4.0,
+                                          self._u(d, o + ho * 4) / 4.0,
+                                          d[o + eo * 4])
+                err = d[o + OFF_P1_ERR * 4]
+                self.z[idx] = 0.0 if err else self._u(d, o + OFF_P1_Z * 4) / 4.0
+
+    @staticmethod
+    def _u(d, o):
+        return int(d[o + 2]) << 16 | int(d[o + 1]) << 8 | int(d[o])
+
+
+class Layout:
+    """Geometry derived from the current window size."""
+
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        # the map is square and sized to whatever vertical room is left
+        avail_h = h - 2 * MARGIN - PANEL_H - STATUS_H
+        avail_w = (w - 3 * MARGIN) * 0.42
+        self.cell = max(int(min(avail_h, avail_w) / GRID), MIN_CELL)
+        self.map_w = GRID * self.cell
+        self.map = pygame.Rect(MARGIN, MARGIN, self.map_w, self.map_w)
+
+        plot_x = MARGIN * 2 + self.map_w + 54
+        plot_w = max(w - plot_x - MARGIN - 14, 160)
+        plot_h = max(h - MARGIN - 22 - STATUS_H - 108, 110)
+        self.plot = pygame.Rect(plot_x, MARGIN + 22, plot_w, plot_h)
+
+        sl_x = MARGIN
+        sl_w = max(self.map_w + 60, 200)
+        sl_y = self.map.bottom + 34
+        self.sl_near = (sl_x, sl_y, sl_w)
+        self.sl_far = (sl_x, sl_y + 40, sl_w)
+        self.sl_bin = (self.plot.x, self.plot.bottom + 86, max(self.plot.w - 40, 160))
+        self.status_y = h - 22
+
+
+class Slider:
+    def __init__(self, x, y, w, lo, hi, value, label, fmt="{0}: {1:.2f} m"):
+        self.rect = pygame.Rect(x, y, w, 14)
+        self.lo, self.hi, self.value, self.label = lo, hi, value, label
+        self.fmt = fmt
+        self.dragging = False
+
+    def place(self, x, y, w):
+        self.rect = pygame.Rect(x, y, w, 14)
+
+    def _px(self):
+        return self.rect.x + int((self.value - self.lo) / (self.hi - self.lo) * self.rect.w)
+
+    def handle(self, ev):
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and \
+                self.rect.inflate(14, 16).collidepoint(ev.pos):
+            self.dragging = True
+            self._set(ev.pos[0]); return True
+        if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+            self.dragging = False
+        if ev.type == pygame.MOUSEMOTION and self.dragging:
+            self._set(ev.pos[0]); return True
+        return False
+
+    def _set(self, x):
+        f = float(np.clip((x - self.rect.x) / self.rect.w, 0, 1))
+        self.value = self.lo + f * (self.hi - self.lo)
+
+    def draw(self, s, font):
+        pygame.draw.rect(s, (52, 52, 60), self.rect, border_radius=7)
+        pygame.draw.rect(s, ACCENT, pygame.Rect(self.rect.x, self.rect.y,
+                                                self._px() - self.rect.x, self.rect.h),
+                         border_radius=7)
+        pygame.draw.circle(s, FG, (self._px(), self.rect.centery), 8)
+        s.blit(font.render(self.fmt.format(self.label, self.value), True, FG),
+               (self.rect.x, self.rect.y - 18))
+
+
+def draw_map(surf, lay, z_mm, near_m, far_m, sel):
+    span = max(far_m - near_m, 1e-3)
+    cell = lay.cell
+    gap = 2 if cell >= 12 else 1
+    for r in range(GRID):
+        for c in range(GRID):
+            z = z_mm[r * GRID + c] / 1000.0
+            rect = pygame.Rect(lay.map.x + c * cell, lay.map.y + r * cell,
+                               cell - gap, cell - gap)
+            if z <= 0:
+                pygame.draw.rect(surf, INVALID, rect, width=1, border_radius=3)
+            else:
+                pygame.draw.rect(surf, TURBO_LUT[int(np.clip((z - near_m) / span, 0, 1) * 255)],
+                                 rect, border_radius=3)
+            if sel == r * GRID + c:
+                pygame.draw.rect(surf, FG, rect.inflate(4, 4), width=2, border_radius=4)
+
+
+def draw_plot(surf, font, lay, frame, sel, mm_per_bin, logscale, nbins, bin0=BIN_ZERO_OFFSET):
+    plot = lay.plot
+    pygame.draw.rect(surf, (26, 26, 32), plot, border_radius=4)
+
+    nbins = int(np.clip(nbins, 1, N_BINS))
+    b = frame.bins[sel][:nbins].astype(float)
+    shown = np.log10(b + 1.0) if logscale else b
+    top = max(shown.max(), 1e-9)
+    bw = plot.w / nbins
+
+    # horizontal gridlines
+    for f in (0.25, 0.5, 0.75):
+        y = plot.bottom - f * plot.h
+        pygame.draw.line(surf, (44, 44, 52), (plot.x, y), (plot.right, y))
+
+    for i, v in enumerate(shown):
+        h = int(v / top * (plot.h - 4))
+        if h > 0:
+            pygame.draw.rect(surf, ACCENT,
+                             pygame.Rect(plot.x + int(i * bw), plot.bottom - h,
+                                         max(int(bw) - 1, 1), h))
+    # ambient light floor
+    if frame.noise[sel] > 0 and not logscale and top > 0:
+        ny = plot.bottom - frame.noise[sel] / top * (plot.h - 4)
+        if plot.y <= ny <= plot.bottom:
+            pygame.draw.line(surf, (150, 150, 160), (plot.x, ny), (plot.right, ny), 1)
+            surf.blit(font.render("noise", True, (150, 150, 160)), (plot.right - 44, ny - 16))
+
+    # peaks the sensor reported, placed by their radial distance
+    for k in range(3):
+        radial, height, err = frame.peaks[sel, k]
+        if err != 0 or radial <= 0:
+            continue
+        bin_pos = radial / mm_per_bin + bin0
+        if not (0 <= bin_pos <= nbins):
+            continue
+        px = plot.x + bin_pos * bw
+        pygame.draw.line(surf, PEAK_COLS[k], (px, plot.y), (px, plot.bottom), 1)
+        surf.blit(font.render("P{0} {1:.0f}mm".format(k + 1, radial), True, PEAK_COLS[k]),
+                  (min(px + 3, plot.right - 70), plot.y + 2 + k * 15))
+
+    pygame.draw.rect(surf, (70, 70, 80), plot, width=1, border_radius=4)
+
+    # x axis in metres
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        bidx = frac * nbins
+        dist_m = (bidx - bin0) * mm_per_bin / 1000.0
+        x = plot.x + frac * plot.w
+        pygame.draw.line(surf, (70, 70, 80), (x, plot.bottom), (x, plot.bottom + 4))
+        lbl = font.render("{0:.1f}m".format(dist_m), True, DIM)
+        surf.blit(lbl, (x - lbl.get_width() / 2, plot.bottom + 6))
+    surf.blit(font.render("bin (0-{0})  ->  distance".format(nbins - 1), True, DIM),
+              (plot.x, plot.bottom + 24))
+    surf.blit(font.render("{0} counts{1}".format("log10 " if logscale else "", ""), True, DIM),
+              (plot.x, plot.y - 18))
+
+    r, c = divmod(sel, GRID)
+    info = "point ({0},{1})  idx {2}   peak counts {3:.0f}   noise {4:.0f}".format(
+        r, c, sel, b.max(), frame.noise[sel])
+    surf.blit(font.render(info, True, FG), (plot.x, plot.bottom + 44))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="AS-DT1 full-waveform viewer")
+    ap.add_argument("--node", default=None, help="UVC node (default: auto-detect)")
+    ap.add_argument("--flmode", default="30mstd", choices=sorted(BIN_NS),
+                    help="range mode the device is in (sets the bin interval)")
+    ap.add_argument("--max-range", type=float, default=5.0)
+    ap.add_argument("--bin-offset", type=float, default=BIN_ZERO_OFFSET,
+                    help="bin index that corresponds to distance 0 "
+                         "(default %(default)s, measured on this unit)")
+    ap.add_argument("--interval", type=int, default=-5, choices=[0, -1, -2, -3, -4, -5],
+                    help="UVC fsync exposure: 0=1000ms, -1=500, -2=250, -3=125, "
+                         "-4=62.5, -5=31.25ms (default -5, i.e. the fastest)")
+    args = ap.parse_args()
+
+    node = args.node or find_uvc_node()
+    if node is None:
+        sys.exit("No AS-DT1 UVC node. Switch to HIST mode first:\n"
+                 "  uv run python viewer/asdt1_mode.py hist")
+
+    mm_per_bin = BIN_NS[args.flmode] * C_MM_PER_NS / 2.0
+
+    hist_api = as_dt1_api_hist()
+    cap = cv2.VideoCapture(node, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        sys.exit("could not open {0}".format(node))
+    cap.set(cv2.CAP_PROP_FORMAT, -1)
+    cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+    # A fresh HIST boot free-runs at 500 ms/frame; this control sets the
+    # measurement interval (see "Setting the Frame Rate using the UVC Protocol").
+    hist_api.uvc_set_fsync(cap, args.interval)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    numbank = 24 if height == 504 else (6 if height == 126 else 12)
+    interval_ms = {0: 1000.0, -1: 500.0, -2: 250.0, -3: 125.0, -4: 62.5, -5: 31.25}
+    print("node {0}  {1}x{2}  banks={3}  {4:.1f} mm/bin  bin0={5}  interval {6}ms".format(
+        node, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), height, numbank, mm_per_bin,
+        args.bin_offset, interval_ms[args.interval]))
+
+    pygame.init()
+    screen = pygame.display.set_mode((WIN_W, WIN_H), pygame.RESIZABLE)
+    pygame.display.set_caption("AS-DT1 waveform viewer")
+    lay = Layout(WIN_W, WIN_H)
+    font = pygame.font.SysFont("dejavusans", 13)
+    clock = pygame.time.Clock()
+
+    frame = HistFrame(hist_api)
+    sel = 12 * GRID + 12
+    logscale = False
+    near_sl = Slider(*lay.sl_near, 0.0, args.max_range, 0.0, "near")
+    far_sl = Slider(*lay.sl_far, 0.0, args.max_range, 2.0, "far")
+    # how many of the 144 bins to show; label doubles as the distance it spans
+    bin_sl = Slider(*lay.sl_bin, 8, N_BINS, N_BINS, "range", fmt="{0}: {1:.0f} bins")
+
+    def relayout(w, h):
+        lay2 = Layout(max(w, MIN_W), max(h, MIN_H))
+        near_sl.place(*lay2.sl_near)
+        far_sl.place(*lay2.sl_far)
+        bin_sl.place(*lay2.sl_bin)
+        return lay2
+
+    running = True
+    try:
+        while running:
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT:
+                    running = False
+                elif ev.type == pygame.VIDEORESIZE:
+                    w, h = max(ev.w, MIN_W), max(ev.h, MIN_H)
+                    screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
+                    lay = relayout(w, h)
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key in (pygame.K_ESCAPE, pygame.K_q):
+                        running = False
+                    elif ev.key == pygame.K_l:
+                        logscale = not logscale
+                    elif ev.key == pygame.K_a:
+                        valid = frame.z[frame.z > 0] / 1000.0
+                        if valid.size > 8:
+                            near_sl.value = max(float(np.percentile(valid, 2)), 0.0)
+                            far_sl.value = float(np.percentile(valid, 98))
+                elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+                    mx, my = ev.pos
+                    if lay.map.collidepoint(mx, my):
+                        c = (mx - lay.map.x) // lay.cell
+                        r = (my - lay.map.y) // lay.cell
+                        if 0 <= r < GRID and 0 <= c < GRID:
+                            sel = int(r * GRID + c)
+                near_sl.handle(ev)
+                far_sl.handle(ev)
+                bin_sl.handle(ev)
+            if near_sl.value > far_sl.value - 0.05:
+                if near_sl.dragging:
+                    near_sl.value = max(far_sl.value - 0.05, near_sl.lo)
+                else:
+                    far_sl.value = min(near_sl.value + 0.05, far_sl.hi)
+
+            ret, raw = cap.read()
+            if ret:
+                d = np.frombuffer(raw, dtype=np.uint8).ravel()
+                if d.size >= numbank * BANK_STRIDE:
+                    frame.update(d, numbank)
+
+            nbins = int(round(bin_sl.value))
+            # label shows both the bin count and the distance that window spans
+            bin_sl.fmt = "{0}: {1:.0f} bins = 0 - %.1f m" % (
+                (nbins - args.bin_offset) * mm_per_bin / 1000.0)
+            screen.fill(BG)
+            draw_map(screen, lay, frame.z, near_sl.value, far_sl.value, sel)
+            draw_plot(screen, font, lay, frame, sel, mm_per_bin, logscale, nbins,
+                      args.bin_offset)
+            near_sl.draw(screen, font)
+            far_sl.draw(screen, font)
+            bin_sl.draw(screen, font)
+            nvalid = int((frame.z > 0).sum())
+            status = "{0}  points {1}/{2}   {3:.0f} fps   [click] select  [l] log  [a] auto-range  [q] quit".format(
+                "EBD ok" if frame.ebd_ok else "EBD NG", nvalid, N_POINTS, clock.get_fps())
+            screen.blit(font.render(status, True, DIM), (MARGIN, lay.status_y))
+            pygame.display.flip()
+            clock.tick(60)
+    finally:
+        cap.release()
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    main()

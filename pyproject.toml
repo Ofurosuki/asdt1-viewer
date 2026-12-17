@@ -1,0 +1,14 @@
+[project]
+name = "asdt1-viewer"
+version = "0.1.0"
+description = "Simple viewers for the Sony AS-DT1 LiDAR depth sensor (point cloud + full waveform)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pyserial>=3.5",
+    "pygame>=2.6",
+    "opencv-python>=4.9",
+]
+
+[tool.uv]
+package = false
