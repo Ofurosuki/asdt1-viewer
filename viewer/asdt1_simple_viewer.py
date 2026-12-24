@@ -24,9 +24,10 @@ from API.as_dt1_api_pcd import as_dt1_api_pcd  # noqa: E402
 GRID = 24                      # sensor is a 24x24 measurement-point array
 N_POINTS = GRID * GRID
 CELL = 22                      # pixels per measurement point
+ROW_SHIFT = CELL // 2          # odd rows sit half a column right of even rows
 MARGIN = 20
 PANEL_H = 118                  # slider panel height
-VIEW_W = GRID * CELL
+VIEW_W = GRID * CELL + ROW_SHIFT
 WIN_W = VIEW_W + 2 * MARGIN + 90   # +90 for the colour bar
 WIN_H = GRID * CELL + 2 * MARGIN + PANEL_H
 
@@ -97,7 +98,7 @@ def draw_cloud(surf, z_grid, near, far):
     for row in range(GRID):
         for col in range(GRID):
             z = z_grid[row, col]
-            x = MARGIN + col * CELL
+            x = MARGIN + col * CELL + (row % 2) * ROW_SHIFT
             y = MARGIN + row * CELL
             rect = pygame.Rect(x, y, CELL - 2, CELL - 2)
             if not np.isfinite(z) or z <= 0:

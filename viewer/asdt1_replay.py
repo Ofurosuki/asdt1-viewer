@@ -260,12 +260,9 @@ def cmd_play(path, loop, fps):
                         near_sl.value = max(float(np.percentile(v, 2)), 0.0)
                         far_sl.value = float(np.percentile(v, 98))
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
-                mx, my = ev.pos
-                if lay.map.collidepoint(mx, my):
-                    c = (mx - lay.map.x) // lay.cell
-                    r = (my - lay.map.y) // lay.cell
-                    if 0 <= r < V.GRID and 0 <= c < V.GRID:
-                        sel = int(r * V.GRID + c)
+                hit = lay.pick(*ev.pos)
+                if hit is not None:
+                    sel = hit
             near_sl.handle(ev); far_sl.handle(ev); bin_sl.handle(ev)
         if near_sl.value > far_sl.value - 0.05:
             far_sl.value = min(near_sl.value + 0.05, far_sl.hi)

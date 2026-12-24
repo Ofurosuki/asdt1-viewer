@@ -86,6 +86,11 @@ uv run python viewer/asdt1_simple_viewer.py
 window the colour map is stretched over; points outside saturate at the ends.
 Cells with no return are drawn as hollow outlines.
 
+The measurement points are staggered, not on a square grid: odd rows sit half a
+column to the right of even rows, and all the viewers draw them that way. This
+only affects the display; recorded data and point indices (`row * 24 + col`) are
+unchanged.
+
 Keys: `a` auto-range, `q` quit. Options: `--port`, `--cycle`, `--max-range`.
 
 ## Waveform viewer (HIST mode)

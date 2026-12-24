@@ -26,6 +26,9 @@ import pygame
 
 GRID = 24
 N_POINTS = GRID * GRID
+# The measurement points are not on a square grid: odd rows sit half a column to
+# the right of even rows. Display only; point indices are still row * GRID + col.
+ROW_STAGGER = 0.5
 N_BINS = 144
 REC_STRIDE = 672          # bytes per measurement point
 BANK_STRIDE = 33600       # bytes per bank
@@ -352,12 +355,13 @@ class Layout:
 
     def __init__(self, w, h):
         self.w, self.h = w, h
-        # the map is square and sized to whatever vertical room is left
+        # the map is sized to whatever vertical room is left
         avail_h = h - 2 * MARGIN - PANEL_H - STATUS_H
         avail_w = (w - 3 * MARGIN) * 0.42
-        self.cell = max(int(min(avail_h, avail_w) / GRID), MIN_CELL)
-        self.map_w = GRID * self.cell
-        self.map = pygame.Rect(MARGIN, MARGIN, self.map_w, self.map_w)
+        self.cell = max(int(min(avail_h / GRID, avail_w / (GRID + ROW_STAGGER))), MIN_CELL)
+        self.stagger = int(ROW_STAGGER * self.cell)     # x shift of odd rows, px
+        self.map_w = GRID * self.cell + self.stagger
+        self.map = pygame.Rect(MARGIN, MARGIN, self.map_w, GRID * self.cell)
 
         plot_x = MARGIN * 2 + self.map_w + 54
         plot_w = max(w - plot_x - MARGIN - 14, 160)
@@ -371,6 +375,18 @@ class Layout:
         self.sl_far = (sl_x, sl_y + 40, sl_w)
         self.sl_bin = (self.plot.x, self.plot.bottom + 86, max(self.plot.w - 40, 160))
         self.status_y = h - 22
+
+    def cell_pos(self, r, c):
+        """Top-left pixel of the cell for row r, column c."""
+        return self.map.x + c * self.cell + (r % 2) * self.stagger, self.map.y + r * self.cell
+
+    def pick(self, mx, my):
+        """Measurement-point index under a pixel, or None outside the cells."""
+        r = (my - self.map.y) // self.cell
+        c = (mx - self.map.x - (r % 2) * self.stagger) // self.cell
+        if 0 <= r < GRID and 0 <= c < GRID:
+            return int(r * GRID + c)
+        return None
 
 
 class Slider:
@@ -418,8 +434,7 @@ def draw_map(surf, lay, z_mm, near_m, far_m, sel):
     for r in range(GRID):
         for c in range(GRID):
             z = z_mm[r * GRID + c] / 1000.0
-            rect = pygame.Rect(lay.map.x + c * cell, lay.map.y + r * cell,
-                               cell - gap, cell - gap)
+            rect = pygame.Rect(*lay.cell_pos(r, c), cell - gap, cell - gap)
             if z <= 0:
                 pygame.draw.rect(surf, INVALID, rect, width=1, border_radius=3)
             else:
@@ -673,12 +688,9 @@ def main():
                             near_sl.value = max(float(np.percentile(valid, 2)), 0.0)
                             far_sl.value = float(np.percentile(valid, 98))
                 elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
-                    mx, my = ev.pos
-                    if lay.map.collidepoint(mx, my):
-                        c = (mx - lay.map.x) // lay.cell
-                        r = (my - lay.map.y) // lay.cell
-                        if 0 <= r < GRID and 0 <= c < GRID:
-                            sel = int(r * GRID + c)
+                    hit = lay.pick(*ev.pos)
+                    if hit is not None:
+                        sel = hit
                 near_sl.handle(ev)
                 far_sl.handle(ev)
                 bin_sl.handle(ev)
