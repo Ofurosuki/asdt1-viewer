@@ -6,17 +6,39 @@ Simple viewers for the Sony AS-DT1 LiDAR depth sensor, built on the bundled SDK
 ## Setup
 
 The Sony AS-DT1 SDK is **not** included in this repository — it is Sony's to
-distribute, and the bundle is ~77 MB. Unpack it next to `viewer/` so the layout
-is:
+distribute, and the bundle is ~77 MB unpacked. Get it from Sony Image Sensing
+Solutions' download page:
+
+<https://www.image-sensing-solutions.eu/general-software-downloads.html>
+
+Under **LiDAR** there are two archives. Only the first is needed here:
+
+| Archive | Size | What it is |
+|---|---|---|
+| `SDK_for_AS-DT1_Ver1-01.zip` | 73 MB | SDK V1.01 (includes firmware update V1.01) — **required** |
+| `ASDT1_viewer_2-0-0.zip` | 50 MB | Sony's own prebuilt viewer, Windows / Linux / ARM64 — not needed |
+
+The links look like plain ZIP URLs but are gated: requesting one without being
+signed in silently redirects to the site's "My Account" page rather than
+returning the file. If you end up with a ~25 KB HTML file instead of a 73 MB
+archive, that is why — register or sign in first. Sony does not appear to host
+this SDK on `sony.net` itself.
+
+Unpack it at the **root of this repository**, so that `SDK_for_AS-DT1_Ver1.01/`
+and `viewer/` sit side by side:
 
 ```
-.
-├── viewer/                      # this repo
+asdt1-viewer/                    # this repo
+├── viewer/
 └── SDK_for_AS-DT1_Ver1.01/      # from Sony, unpacked here
     └── application/src/API/
 ```
 
-The viewers import `API.as_dt1_api_pcd` / `API.as_dt1_api_hist` from that path.
+Note the ZIP is named `...Ver1-01` but unpacks to a `...Ver1.01` directory;
+the viewers resolve `viewer/../SDK_for_AS-DT1_Ver1.01/application/src`, so
+rename it if your archive differs. They import `API.as_dt1_api_pcd` /
+`API.as_dt1_api_hist` from that path, and fail at startup with
+`ModuleNotFoundError: No module named 'API'` if it is missing or misplaced.
 
 Dependencies are managed with [uv](https://docs.astral.sh/uv/):
 
