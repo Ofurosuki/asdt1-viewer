@@ -8,3 +8,6 @@ __pycache__/
 # See README for where to put the SDK.
 SDK_for_AS-DT1_Ver1.01/
 asdt1_viewer_2.0.0/
+
+# Research notes, not for publication.
+FULLWAVEFORM_SLAM.md
