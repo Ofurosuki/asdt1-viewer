@@ -149,6 +149,43 @@ def cmd_b2nd(path, out, max_frames=0):
     print("  peaks {0}  [frame][point][peak][radial_mm, height, err]".format(peaks.shape))
     if imu:
         print("  imu   {0}  [hdr, ax,ay,az, gx,gy,gz, temp, ts]".format(imu_a.shape))
+    return out
+
+
+def verify_b2nd(rec_path, out):
+    """Re-decode the .rec and compare every frame against the export.
+
+    The export is a lossy-by-omission view of the recording: it keeps the
+    decoded arrays, not the raw bytes. Deleting the source is therefore only
+    safe once the decode has been shown to round-trip, so this checks all of
+    bins/peaks/z/t/imu rather than sampling.
+    """
+    meta, a = open_b2nd(out)
+    _, info, gen = load_meta(rec_path)
+    banks = info.get("banks", 12)
+    frame = V.HistFrame(as_dt1_api_hist())
+    bins, peaks, zs, ts_a = a["bins"], a["peaks"], a["z"], a["t"][:]
+    i = 0
+    imu = []
+    for ts, buf, tag in gen:
+        if tag == b"IMU\x00":
+            imu.extend(V.decode_imu(buf))
+            continue
+        if i >= len(ts_a):
+            break
+        frame.update(np.frombuffer(buf, dtype=np.uint8).ravel(), banks)
+        if not (np.array_equal(bins[i], frame.bins.astype(np.uint32))
+                and np.array_equal(peaks[i], frame.peaks)
+                and np.array_equal(zs[i], frame.z)
+                and ts_a[i] == ts):
+            return False, "frame {0} differs".format(i)
+        i += 1
+    if i != len(ts_a):
+        return False, "frame count {0} != {1}".format(i, len(ts_a))
+    want = np.array(imu, dtype=np.float64) if imu else np.zeros((0, 9))
+    if not np.array_equal(a["imu"][:], want):
+        return False, "imu differs"
+    return True, "{0} frames, {1} imu samples".format(i, len(want))
 
 
 def open_b2nd(path):
@@ -264,13 +301,24 @@ def main():
     ap.add_argument("--b2nd", metavar="OUT",
                     help="export decoded bins/peaks to a Blosc2 directory")
     ap.add_argument("--max-frames", type=int, default=0, help="limit frames for --b2nd")
+    ap.add_argument("--verify-then-remove", action="store_true",
+                    help="with --b2nd: re-check every frame, then delete the .rec")
     ap.add_argument("--loop", action="store_true", help="loop playback")
     ap.add_argument("--fps", type=float, default=30.0, help="playback rate")
     args = ap.parse_args()
     if args.info:
         cmd_info(args.path)
     elif args.b2nd:
-        cmd_b2nd(args.path, args.b2nd, args.max_frames)
+        out = cmd_b2nd(args.path, args.b2nd, args.max_frames)
+        if args.verify_then_remove:
+            if args.max_frames:
+                sys.exit("--verify-then-remove needs the whole recording; "
+                         "drop --max-frames")
+            ok, why = verify_b2nd(args.path, out)
+            if not ok:
+                sys.exit("verify FAILED ({0}); keeping {1}".format(why, args.path))
+            os.remove(args.path)
+            print("verified {0}; removed {1}".format(why, args.path))
     else:
         cmd_play(args.path, args.loop, args.fps)
 

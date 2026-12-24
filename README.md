@@ -136,7 +136,23 @@ shows elapsed time, frame count, size, and any dropped frames.
 ```bash
 uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures
 uv run python viewer/asdt1_waveform_viewer.py --record --record-seconds 10   # headless
+uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures --convert
 ```
+
+With `--convert`, each finished recording is decoded to a `.b2` (see
+[Replaying](#replaying)) in a child process and the `.rec` is deleted, which
+keeps the ~4x larger raw file from piling up at 11 MB/s. Conversion runs off
+the capture thread, so the viewer keeps rendering and you can record again
+immediately; quitting waits for any still running.
+
+The `.rec` is removed **only** after every frame of the export has been
+re-decoded and compared against it (bins, peaks, z, timestamps and IMU). If
+anything differs, the export is left in place and the `.rec` is kept. Add
+`--keep-rec` to keep both regardless.
+
+Converting discards the raw bytes, so the current decode — the bin offset, the
+row order, the peak fields — is baked into the result. Keep the `.rec` if you
+expect the decoding to change.
 
 Recordings store the **raw UVC frames**, so the complete 144-bin histogram of
 all 576 measurement points is kept for every frame, along with all three peaks,

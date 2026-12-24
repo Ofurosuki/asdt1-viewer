@@ -507,6 +507,11 @@ def main():
                     help="start recording immediately on launch")
     ap.add_argument("--record-seconds", type=float, default=0.0,
                     help="with --record, stop and exit after this many seconds")
+    ap.add_argument("--convert", action="store_true",
+                    help="after each recording, decode it to Blosc2 (.b2) in "
+                         "the background and delete the .rec once verified")
+    ap.add_argument("--keep-rec", action="store_true",
+                    help="with --convert, keep the raw .rec as well")
     ap.add_argument("--bin-offset", type=float, default=BIN_ZERO_OFFSET,
                     help="bin index that corresponds to distance 0 "
                          "(default %(default)s, measured on this unit)")
@@ -550,6 +555,7 @@ def main():
     logscale = False
     rec = None
     imu = None
+    converters = []
 
     def start_rec():
         name = time.strftime("asdt1_%Y%m%d_%H%M%S.rec")
@@ -588,6 +594,38 @@ def main():
                   n, r.imu_blocks, rd.samples if rd else 0, drop, nbytes / 1e6, r.path))
         if r.error:
             print("  write error: {0}".format(r.error))
+            return
+        if args.convert and n:
+            convert_async(r.path, args.keep_rec)
+
+    def convert_async(path, keep):
+        """Decode a finished .rec to Blosc2 in the background.
+
+        Runs off the capture thread so a long recording does not freeze the
+        viewer, and the .rec is only removed once every frame of the export
+        has been checked against it. Decoding in a child process keeps it off
+        the GIL, so the viewer keeps rendering at full rate meanwhile.
+
+        The thread is tracked in `converters` and joined before exit: it is a
+        daemon, so leaving it unjoined would truncate the export whenever the
+        viewer quits first (every --record-seconds run, for instance).
+        """
+        def work():
+            out = os.path.splitext(path)[0] + ".b2"
+            here = os.path.dirname(os.path.abspath(__file__))
+            cmd = [sys.executable, os.path.join(here, "asdt1_replay.py"),
+                   path, "--b2nd", out]
+            if not keep:
+                cmd.append("--verify-then-remove")
+            try:
+                subprocess.run(cmd, check=True)
+            except Exception as exc:
+                print("convert failed for {0}: {1} (the .rec is kept)".format(
+                    path, exc))
+
+        t = threading.Thread(target=work, daemon=True)
+        converters.append(t)
+        t.start()
 
     if args.record:
         rec = start_rec()
@@ -704,6 +742,11 @@ def main():
             stop_rec(rec, imu)
         cap.release()
         pygame.quit()
+        live = [t for t in converters if t.is_alive()]
+        if live:
+            print("waiting for {0} conversion(s) to finish...".format(len(live)))
+            for t in live:
+                t.join()
 
 
 if __name__ == "__main__":
