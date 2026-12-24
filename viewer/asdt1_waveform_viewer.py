@@ -560,6 +560,7 @@ def main():
                 "imu": not args.no_imu, "cdc_port": args.cdc_port,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
         try:
+            os.makedirs(args.record_dir, exist_ok=True)
             r = Recorder(path, meta)
         except Exception as exc:
             print("cannot record: {0}".format(exc))
