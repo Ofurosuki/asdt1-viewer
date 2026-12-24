@@ -13,8 +13,12 @@ Right : the 144-bin ToF histogram for the selected measurement point, with the
 import argparse
 import glob
 import os
+import queue
+import struct
 import subprocess
 import sys
+import threading
+import time
 
 import cv2
 import numpy as np
@@ -128,6 +132,117 @@ class HistFrame:
     @staticmethod
     def _u(d, o):
         return int(d[o + 2]) << 16 | int(d[o + 1]) << 8 | int(d[o])
+
+
+REC_MAGIC = b"ASDT1REC"
+REC_VERSION = 1
+
+
+class Recorder:
+    """Writes raw UVC frames to disk from a background thread.
+
+    Raw frames are stored rather than decoded arrays: it is lossless, keeps
+    everything the sensor sent (bins, all three peaks, EBD timestamps), and
+    stays replayable if the decoding here ever changes. That costs ~12 MB/s at
+    30 fps, so the write happens off the capture thread; if the disk cannot
+    keep up the queue drops frames instead of stalling the viewer.
+
+    Layout: a text header line (JSON-ish, newline terminated), then per frame
+    a 16-byte record header (magic4 + u32 length + f64 monotonic timestamp)
+    followed by the frame bytes.
+    """
+
+    def __init__(self, path, meta, maxqueue=16):
+        self.path = path
+        self.q = queue.Queue(maxsize=maxqueue)
+        self.frames = 0
+        self.dropped = 0
+        self.bytes = 0
+        self._err = None
+        self._stop = threading.Event()
+        self._fh = open(path, "wb")
+        self._fh.write(REC_MAGIC + struct.pack("<I", REC_VERSION))
+        hdr = (repr(meta) + "\n").encode("utf-8")
+        self._fh.write(struct.pack("<I", len(hdr)) + hdr)
+        self._t0 = time.monotonic()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                break
+            ts, buf = item
+            try:
+                self._fh.write(b"FRM\x00" + struct.pack("<Id", len(buf), ts))
+                self._fh.write(buf)
+                self.frames += 1
+                self.bytes += len(buf)
+            except Exception as exc:          # disk full, unplugged media, ...
+                self._err = str(exc)
+                break
+
+    def add(self, buf):
+        if self._err:
+            return
+        try:
+            self.q.put_nowait((time.monotonic() - self._t0, buf))
+        except queue.Full:
+            self.dropped += 1
+
+    @property
+    def error(self):
+        return self._err
+
+    @property
+    def seconds(self):
+        return time.monotonic() - self._t0
+
+    def close(self):
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=5.0)
+        try:
+            self._fh.close()
+        except Exception:
+            pass
+        return self.frames, self.dropped, self.bytes
+
+
+def read_recording(path):
+    """Yield (timestamp, frame_bytes) from a recording, with its metadata.
+
+    Returns (meta, generator). Kept here so a recording can be replayed or
+    analysed with the same decoder the viewer uses.
+    """
+    fh = open(path, "rb")
+    if fh.read(8) != REC_MAGIC:
+        fh.close()
+        raise ValueError("{0}: not an AS-DT1 recording".format(path))
+    ver = struct.unpack("<I", fh.read(4))[0]
+    hlen = struct.unpack("<I", fh.read(4))[0]
+    meta = fh.read(hlen).decode("utf-8").strip()
+
+    def gen():
+        try:
+            while True:
+                head = fh.read(16)
+                if len(head) < 16:
+                    return
+                tag, ln, ts = head[:4], *struct.unpack("<Id", head[4:])
+                if tag != b"FRM\x00":
+                    return
+                buf = fh.read(ln)
+                if len(buf) < ln:
+                    return
+                yield ts, buf
+        finally:
+            fh.close()
+
+    return {"version": ver, "meta": meta}, gen()
 
 
 class Layout:
@@ -280,6 +395,12 @@ def main():
     ap.add_argument("--flmode", default="30mstd", choices=sorted(BIN_NS),
                     help="range mode the device is in (sets the bin interval)")
     ap.add_argument("--max-range", type=float, default=5.0)
+    ap.add_argument("--record-dir", default=".",
+                    help="where [r] writes recordings (default: current dir)")
+    ap.add_argument("--record", action="store_true",
+                    help="start recording immediately on launch")
+    ap.add_argument("--record-seconds", type=float, default=0.0,
+                    help="with --record, stop and exit after this many seconds")
     ap.add_argument("--bin-offset", type=float, default=BIN_ZERO_OFFSET,
                     help="bin index that corresponds to distance 0 "
                          "(default %(default)s, measured on this unit)")
@@ -321,6 +442,32 @@ def main():
     frame = HistFrame(hist_api)
     sel = 12 * GRID + 12
     logscale = False
+    rec = None
+
+    def start_rec():
+        name = time.strftime("asdt1_%Y%m%d_%H%M%S.rec")
+        path = os.path.join(args.record_dir, name)
+        meta = {"node": node, "banks": numbank, "mm_per_bin": round(mm_per_bin, 3),
+                "bin_offset": args.bin_offset, "flmode": args.flmode,
+                "interval_ms": interval_ms[args.interval], "frame_bytes": numbank * BANK_STRIDE,
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        try:
+            r = Recorder(path, meta)
+        except Exception as exc:
+            print("cannot record: {0}".format(exc))
+            return None
+        print("recording -> {0}".format(path))
+        return r
+
+    def stop_rec(r):
+        n, drop, nbytes = r.close()
+        print("stopped: {0} frames, {1} dropped, {2:.1f} MB -> {3}".format(
+            n, drop, nbytes / 1e6, r.path))
+        if r.error:
+            print("  write error: {0}".format(r.error))
+
+    if args.record:
+        rec = start_rec()
     near_sl = Slider(*lay.sl_near, 0.0, args.max_range, 0.0, "near")
     far_sl = Slider(*lay.sl_far, 0.0, args.max_range, 2.0, "far")
     # how many of the 144 bins to show; label doubles as the distance it spans
@@ -348,6 +495,12 @@ def main():
                         running = False
                     elif ev.key == pygame.K_l:
                         logscale = not logscale
+                    elif ev.key == pygame.K_r:
+                        if rec is None:
+                            rec = start_rec()
+                        else:
+                            stop_rec(rec)
+                            rec = None
                     elif ev.key == pygame.K_a:
                         valid = frame.z[frame.z > 0] / 1000.0
                         if valid.size > 8:
@@ -374,6 +527,15 @@ def main():
                 d = np.frombuffer(raw, dtype=np.uint8).ravel()
                 if d.size >= numbank * BANK_STRIDE:
                     frame.update(d, numbank)
+                    if rec is not None:
+                        # copy: the capture buffer is reused by the next read
+                        rec.add(d.tobytes())
+
+            if rec is not None and args.record_seconds > 0 and \
+                    rec.seconds >= args.record_seconds:
+                stop_rec(rec)
+                rec = None
+                running = False
 
             nbins = int(round(bin_sl.value))
             # label shows both the bin count and the distance that window spans
@@ -387,12 +549,26 @@ def main():
             far_sl.draw(screen, font)
             bin_sl.draw(screen, font)
             nvalid = int((frame.z > 0).sum())
-            status = "{0}  points {1}/{2}   {3:.0f} fps   [click] select  [l] log  [a] auto-range  [q] quit".format(
+            status = ("{0}  points {1}/{2}   {3:.0f} fps   "
+                      "[click] select  [l] log  [a] auto-range  [r] record  [q] quit").format(
                 "EBD ok" if frame.ebd_ok else "EBD NG", nvalid, N_POINTS, clock.get_fps())
             screen.blit(font.render(status, True, DIM), (MARGIN, lay.status_y))
+            if rec is not None:
+                txt = "REC {0:.0f}s  {1} frames  {2:.0f} MB".format(
+                    rec.seconds, rec.frames, rec.bytes / 1e6)
+                if rec.dropped:
+                    txt += "  ({0} dropped)".format(rec.dropped)
+                if rec.error:
+                    txt = "REC FAILED: {0}".format(rec.error)
+                lbl = font.render(txt, True, (255, 110, 110))
+                lx = lay.w - lbl.get_width() - MARGIN
+                pygame.draw.circle(screen, (255, 70, 70), (lx - 12, lay.status_y + 7), 5)
+                screen.blit(lbl, (lx, lay.status_y))
             pygame.display.flip()
             clock.tick(60)
     finally:
+        if rec is not None:
+            stop_rec(rec)
         cap.release()
         pygame.quit()
 

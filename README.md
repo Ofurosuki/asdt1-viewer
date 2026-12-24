@@ -106,6 +106,52 @@ The setting sticks in the device until the next mode switch, so a slow rate can
 outlive the process that set it. If capture seems stuck at an odd rate, pass
 `--interval` explicitly rather than assuming the device is idle.
 
+## Recording
+
+Press `r` in the waveform viewer to start and stop recording; the status line
+shows elapsed time, frame count, size, and any dropped frames.
+
+```bash
+uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures
+uv run python viewer/asdt1_waveform_viewer.py --record --record-seconds 10   # headless
+```
+
+Recordings store the **raw UVC frames**, so the complete 144-bin histogram of
+all 576 measurement points is kept for every frame, along with all three peaks,
+the noise level and the EBD timestamps. Nothing is reduced to a point cloud on
+the way in, and a recording decodes exactly as the live stream did — including
+if the decoding here changes later.
+
+That costs about **11 MB/s** (403200 B per frame at 30 fps, ~660 MB/min), so
+check the free space before a long capture. The write runs on a background
+thread with a bounded queue: if the disk cannot keep up it drops frames and
+counts them rather than stalling the viewer. Measured on this machine, a 5 s
+capture wrote 136 frames at a true 30.0 fps with zero drops, and the container
+adds 0.004% over the raw payload.
+
+### Replaying
+
+```bash
+uv run python viewer/asdt1_replay.py rec.rec              # play in the viewer
+uv run python viewer/asdt1_replay.py rec.rec --info       # header and duration
+uv run python viewer/asdt1_replay.py rec.rec --npz out.npz
+```
+
+Playback has the same controls as the live viewer, plus `space` to pause and
+the arrow keys to step frame by frame.
+
+`--npz` decodes to numpy arrays for analysis: `bins` is
+`(frames, 576, 144)` uint32 photon counts, `peaks` is
+`(frames, 576, 3, 3)` holding `[radial_mm, height, err]` per peak, with `z`,
+`t`, `mm_per_bin` and `bin_offset` alongside.
+
+### File format
+
+A 16-byte header (`ASDT1REC`, version, metadata length) then the metadata as a
+text line, followed per frame by `FRM\0`, a `uint32` length and a `float64`
+monotonic timestamp, then the frame bytes. A truncated file (interrupted
+capture) still reads back every complete frame.
+
 ### Row order
 
 Banks are interleaved across the image rather than laid out in scanline order:
