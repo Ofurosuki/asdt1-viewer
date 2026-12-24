@@ -122,6 +122,15 @@ the noise level and the EBD timestamps. Nothing is reduced to a point cloud on
 the way in, and a recording decodes exactly as the live stream did — including
 if the decoding here changes later.
 
+**IMU is captured too.** In HIST mode the histogram arrives over UVC but the
+IMU is emitted on the *CDC* interface (manual p.31), so the recorder reads both
+and interleaves them in one file. The IMU only streams while the measurement
+cycle is running, so it is started after the UVC stream is live. Samples arrive
+at ~150 Hz; those with header `0x6C` coincide with a measurement trigger and
+are what you align IMU to histogram frames with. Measured from a recording:
+`|a| = 9.78 ± 0.01 m/s²` at rest with gyro ≈ 0. Disable with `--no-imu`, or
+point it elsewhere with `--cdc-port`.
+
 That costs about **11 MB/s** (403200 B per frame at 30 fps, ~660 MB/min), so
 check the free space before a long capture. The write runs on a background
 thread with a bounded queue: if the disk cannot keep up it drops frames and

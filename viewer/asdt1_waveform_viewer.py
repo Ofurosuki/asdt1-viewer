@@ -135,7 +135,102 @@ class HistFrame:
 
 
 REC_MAGIC = b"ASDT1REC"
-REC_VERSION = 1
+REC_VERSION = 2          # v2 adds interleaved IMU records
+
+IMU_HDR_NORMAL = 0x68
+IMU_HDR_FSYNC = 0x6C     # this sample coincides with a measurement trigger
+
+
+class ImuReader:
+    """Reads IMU samples from the CDC port while HIST streams over UVC.
+
+    In HIST mode the histogram comes over UVC but the IMU is emitted on the
+    CDC interface (API manual p.31), between BEGIN IMU / END markers, as
+    16-byte big-endian records. It only flows while the measurement cycle is
+    running, so this must be started after the UVC stream is live.
+    """
+
+    def __init__(self, port, on_block=None):
+        self.port = port
+        self.on_block = on_block
+        self.samples = 0
+        self.blocks = 0
+        self.error = None
+        self._stop = threading.Event()
+        self._ser = None
+        self._buf = b""
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            import serial
+            self._ser = serial.Serial(self.port, 0, timeout=0.3)
+            time.sleep(0.2)
+            self._ser.reset_input_buffer()
+        except Exception as exc:
+            self.error = str(exc)
+            return
+        while not self._stop.is_set():
+            try:
+                n = self._ser.in_waiting
+                if n:
+                    self._buf += self._ser.read(n)
+                    self._drain()
+                else:
+                    time.sleep(0.01)
+            except Exception as exc:
+                self.error = str(exc)
+                return
+
+    def _drain(self):
+        # keep whole BEGIN..END blocks, leave any partial tail in the buffer
+        while True:
+            i = self._buf.find(b"BEGIN IMU\r\n")
+            if i < 0:
+                if len(self._buf) > 65536:
+                    self._buf = self._buf[-4096:]
+                return
+            start = i + 11
+            # The payload is binary, so the END marker is not reliably preceded
+            # by CRLF; search for it directly and trim a CRLF only if present.
+            j = self._buf.find(b"END", start)
+            if j < 0:
+                return
+            body = self._buf[start:j]
+            if body.endswith(b"\r\n"):
+                body = body[:-2]
+            self._buf = self._buf[j + 3:]
+            self.blocks += 1
+            self.samples += sum(1 for k in range(len(body) // 16)
+                                if body[k * 16] in (IMU_HDR_NORMAL, IMU_HDR_FSYNC))
+            if self.on_block:
+                self.on_block(body)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        try:
+            if self._ser:
+                self._ser.close()
+        except Exception:
+            pass
+
+
+def decode_imu(body):
+    """16-byte records -> (header, ax, ay, az, gx, gy, gz, temp, ts) tuples.
+
+    Records with an unknown header byte are skipped: the CDC stream can be
+    picked up mid-record, and a misaligned parse corrupts every field.
+    Scaling (manual p.31): accel 4G full scale over 32768, gyro 500 deg/s.
+    """
+    out = []
+    for k in range(len(body) // 16):
+        rec = body[k * 16:(k + 1) * 16]
+        if rec[0] not in (IMU_HDR_NORMAL, IMU_HDR_FSYNC):
+            continue
+        out.append(struct.unpack(">BhhhhhhBH", rec))
+    return out
 
 
 class Recorder:
@@ -156,6 +251,7 @@ class Recorder:
         self.path = path
         self.q = queue.Queue(maxsize=maxqueue)
         self.frames = 0
+        self.imu_blocks = 0
         self.dropped = 0
         self.bytes = 0
         self._err = None
@@ -173,23 +269,29 @@ class Recorder:
             item = self.q.get()
             if item is None:
                 break
-            ts, buf = item
+            ts, buf, kind = item
             try:
-                self._fh.write(b"FRM\x00" + struct.pack("<Id", len(buf), ts))
+                self._fh.write(kind + struct.pack("<Id", len(buf), ts))
                 self._fh.write(buf)
-                self.frames += 1
+                if kind == b"FRM\x00":
+                    self.frames += 1
+                else:
+                    self.imu_blocks += 1
                 self.bytes += len(buf)
             except Exception as exc:          # disk full, unplugged media, ...
                 self._err = str(exc)
                 break
 
-    def add(self, buf):
+    def add(self, buf, kind=b"FRM\x00"):
         if self._err:
             return
         try:
-            self.q.put_nowait((time.monotonic() - self._t0, buf))
+            self.q.put_nowait((time.monotonic() - self._t0, buf, kind))
         except queue.Full:
             self.dropped += 1
+
+    def add_imu(self, body):
+        self.add(body, kind=b"IMU\x00")
 
     @property
     def error(self):
@@ -233,12 +335,12 @@ def read_recording(path):
                 if len(head) < 16:
                     return
                 tag, ln, ts = head[:4], *struct.unpack("<Id", head[4:])
-                if tag != b"FRM\x00":
+                if tag not in (b"FRM\x00", b"IMU\x00"):
                     return
                 buf = fh.read(ln)
                 if len(buf) < ln:
                     return
-                yield ts, buf
+                yield ts, buf, tag
         finally:
             fh.close()
 
@@ -395,6 +497,10 @@ def main():
     ap.add_argument("--flmode", default="30mstd", choices=sorted(BIN_NS),
                     help="range mode the device is in (sets the bin interval)")
     ap.add_argument("--max-range", type=float, default=5.0)
+    ap.add_argument("--no-imu", action="store_true",
+                    help="do not capture IMU from the CDC port while recording")
+    ap.add_argument("--cdc-port", default="/dev/ttyACM0",
+                    help="CDC port the IMU is read from during HIST capture")
     ap.add_argument("--record-dir", default=".",
                     help="where [r] writes recordings (default: current dir)")
     ap.add_argument("--record", action="store_true",
@@ -443,6 +549,7 @@ def main():
     sel = 12 * GRID + 12
     logscale = False
     rec = None
+    imu = None
 
     def start_rec():
         name = time.strftime("asdt1_%Y%m%d_%H%M%S.rec")
@@ -450,6 +557,7 @@ def main():
         meta = {"node": node, "banks": numbank, "mm_per_bin": round(mm_per_bin, 3),
                 "bin_offset": args.bin_offset, "flmode": args.flmode,
                 "interval_ms": interval_ms[args.interval], "frame_bytes": numbank * BANK_STRIDE,
+                "imu": not args.no_imu, "cdc_port": args.cdc_port,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
         try:
             r = Recorder(path, meta)
@@ -459,15 +567,31 @@ def main():
         print("recording -> {0}".format(path))
         return r
 
-    def stop_rec(r):
+    def start_imu(r):
+        if args.no_imu:
+            return None
+        rd = ImuReader(args.cdc_port, on_block=r.add_imu)
+        time.sleep(0.2)
+        if rd.error:
+            print("IMU unavailable ({0}); recording histograms only".format(rd.error))
+            rd.close()
+            return None
+        return rd
+
+    def stop_rec(r, rd):
+        if rd is not None:
+            rd.close()
         n, drop, nbytes = r.close()
-        print("stopped: {0} frames, {1} dropped, {2:.1f} MB -> {3}".format(
-            n, drop, nbytes / 1e6, r.path))
+        print("stopped: {0} frames, {1} IMU blocks ({2} samples), {3} dropped, "
+              "{4:.1f} MB -> {5}".format(
+                  n, r.imu_blocks, rd.samples if rd else 0, drop, nbytes / 1e6, r.path))
         if r.error:
             print("  write error: {0}".format(r.error))
 
     if args.record:
         rec = start_rec()
+        if rec is not None:
+            imu = start_imu(rec)
     near_sl = Slider(*lay.sl_near, 0.0, args.max_range, 0.0, "near")
     far_sl = Slider(*lay.sl_far, 0.0, args.max_range, 2.0, "far")
     # how many of the 144 bins to show; label doubles as the distance it spans
@@ -498,9 +622,12 @@ def main():
                     elif ev.key == pygame.K_r:
                         if rec is None:
                             rec = start_rec()
+                            if rec is not None:
+                                imu = start_imu(rec)
                         else:
-                            stop_rec(rec)
+                            stop_rec(rec, imu)
                             rec = None
+                            imu = None
                     elif ev.key == pygame.K_a:
                         valid = frame.z[frame.z > 0] / 1000.0
                         if valid.size > 8:
@@ -533,8 +660,9 @@ def main():
 
             if rec is not None and args.record_seconds > 0 and \
                     rec.seconds >= args.record_seconds:
-                stop_rec(rec)
+                stop_rec(rec, imu)
                 rec = None
+                imu = None
                 running = False
 
             nbins = int(round(bin_sl.value))
@@ -556,6 +684,10 @@ def main():
             if rec is not None:
                 txt = "REC {0:.0f}s  {1} frames  {2:.0f} MB".format(
                     rec.seconds, rec.frames, rec.bytes / 1e6)
+                if imu is not None:
+                    txt += "  imu {0}".format(imu.samples)
+                elif not args.no_imu:
+                    txt += "  (no imu)"
                 if rec.dropped:
                     txt += "  ({0} dropped)".format(rec.dropped)
                 if rec.error:
@@ -568,7 +700,7 @@ def main():
             clock.tick(60)
     finally:
         if rec is not None:
-            stop_rec(rec)
+            stop_rec(rec, imu)
         cap.release()
         pygame.quit()
 

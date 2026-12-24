@@ -35,8 +35,13 @@ def load_meta(path):
 def cmd_info(path):
     meta, info, gen = load_meta(path)
     n = 0
+    imu_blocks = imu_samples = 0
     first = last = None
-    for ts, _ in gen:
+    for ts, buf, tag in gen:
+        if tag == b"IMU\x00":
+            imu_blocks += 1
+            imu_samples += len(V.decode_imu(buf))
+            continue
         if first is None:
             first = ts
         last = ts
@@ -46,6 +51,8 @@ def cmd_info(path):
     for k in sorted(info):
         print("  {0:<12}: {1}".format(k, info[k]))
     print("frames   : {0}".format(n))
+    if imu_blocks:
+        print("imu      : {0} blocks, {1} samples".format(imu_blocks, imu_samples))
     if n > 1:
         print("duration : {0:.2f} s  ({1:.1f} fps)".format(last - first, (n - 1) / (last - first)))
 
@@ -55,9 +62,15 @@ def cmd_npz(path, out, max_frames=0):
     banks = info.get("banks", 12)
     frame = V.HistFrame(as_dt1_api_hist())
     bins, peaks, zs, times = [], [], [], []
-    for i, (ts, buf) in enumerate(gen):
+    imu = []
+    i = 0
+    for ts, buf, tag in gen:
+        if tag == b"IMU\x00":
+            imu.extend(V.decode_imu(buf))
+            continue
         if max_frames and i >= max_frames:
             break
+        i += 1
         frame.update(np.frombuffer(buf, dtype=np.uint8).ravel(), banks)
         bins.append(frame.bins.astype(np.uint32).copy())
         peaks.append(frame.peaks.copy())
@@ -65,12 +78,15 @@ def cmd_npz(path, out, max_frames=0):
         times.append(ts)
     np.savez_compressed(out, bins=np.array(bins), peaks=np.array(peaks),
                         z=np.array(zs), t=np.array(times),
+                        imu=np.array(imu) if imu else np.zeros((0, 9)),
                         mm_per_bin=info.get("mm_per_bin", 250.327),
                         bin_offset=info.get("bin_offset", V.BIN_ZERO_OFFSET))
     print("{0} frames -> {1} ({2:.1f} MB)".format(
         len(bins), out, os.path.getsize(out) / 1e6))
     print("  bins  {0}  uint32 photon counts".format(np.array(bins).shape))
     print("  peaks {0}  [frame][point][peak][radial_mm, height, err]".format(np.array(peaks).shape))
+    if imu:
+        print("  imu   {0}  [hdr, ax,ay,az, gx,gy,gz, temp, ts]".format(np.array(imu).shape))
 
 
 def cmd_play(path, loop, fps):
@@ -78,7 +94,7 @@ def cmd_play(path, loop, fps):
     banks = info.get("banks", 12)
     mm_per_bin = info.get("mm_per_bin", 250.327)
     bin0 = info.get("bin_offset", V.BIN_ZERO_OFFSET)
-    frames = [buf for _, buf in gen]
+    frames = [buf for _, buf, tag in gen if tag == b"FRM\x00"]
     if not frames:
         sys.exit("no frames in {0}".format(path))
 
