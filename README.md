@@ -165,16 +165,42 @@ adds 0.004% over the raw payload.
 ```bash
 uv run python viewer/asdt1_replay.py rec.rec              # play in the viewer
 uv run python viewer/asdt1_replay.py rec.rec --info       # header and duration
-uv run python viewer/asdt1_replay.py rec.rec --npz out.npz
+uv run python viewer/asdt1_replay.py rec.rec --b2nd out.b2
 ```
 
 Playback has the same controls as the live viewer, plus `space` to pause and
 the arrow keys to step frame by frame.
 
-`--npz` decodes to numpy arrays for analysis: `bins` is
-`(frames, 576, 144)` uint32 photon counts, `peaks` is
-`(frames, 576, 3, 3)` holding `[radial_mm, height, err]` per peak, with `z`,
-`t`, `mm_per_bin` and `bin_offset` alongside.
+`--b2nd` decodes to a [Blosc2](https://www.blosc.org/) directory for analysis:
+`bins.b2nd` is `(frames, 576, 144)` uint32 photon counts, `peaks.b2nd` is
+`(frames, 576, 3, 3)` holding `[radial_mm, height, err]` per peak, with
+`z.b2nd`, `t.b2nd`, `imu.b2nd` and a `meta.json` carrying `mm_per_bin`,
+`bin_offset` and the frame count.
+
+```python
+from asdt1_replay import open_b2nd
+meta, a = open_b2nd("out.b2")
+wave = a["bins"][150, 300, :]   # one point's histogram, no full decompress
+```
+
+Arrays are chunked one frame per chunk, so reading a single frame touches only
+that frame. Frames are written as they decode, so memory stays flat and there
+is no need to cap the export length.
+
+Measured against `np.savez_compressed`, which this replaced, on 300 real
+frames (99.5 MB raw):
+
+| | size | write | read | one frame |
+|---|---|---|---|---|
+| `np.savez_compressed` | 41.0 MB (2.43x) | 8.74 s | 0.42 s | 0.427 s |
+| Blosc2 zstd-5 + shuffle | 27.9 MB (3.56x) | 0.18 s | 0.04 s | 0.0014 s |
+
+The counts are 17-bit inside a uint32, so the top 15 bits are always zero and
+the shuffle filter collapses those byte planes; `savez` is single-threaded
+zlib, which is why the write is ~49x slower. Two things that look like they
+should help do not: splitting into uint16+uint8 gains nothing (shuffle already
+does it), and frame-to-frame delta coding makes compression *worse* (2.84x),
+because photon counts are Poisson noise and differencing adds entropy.
 
 ### File format
 
