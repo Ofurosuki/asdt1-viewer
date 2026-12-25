@@ -10,45 +10,15 @@ always installed, so this sends the flstart/reboot pair over CDC directly.
   uv run python viewer/asdt1_mode.py cdc
 """
 import argparse
-import glob
-import os
 import sys
 import time
 
-SDK_SRC = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "..", "SDK_for_AS-DT1_Ver1.01", "application", "src",
-)
-sys.path.insert(0, os.path.normpath(SDK_SRC))
+from asdt1_capture import add_sdk_to_path, find_cdc_port, find_uvc_node
+
+add_sdk_to_path()
 from API.as_dt1_api_pcd import as_dt1_api_pcd  # noqa: E402
 
 REBOOT_WAIT = 8.0
-
-
-def find_cdc_port():
-    """First CDC port whose USB VID/PID matches the AS-DT1."""
-    import serial.tools.list_ports as lp
-    for p in lp.comports():
-        if p.vid == 0x054C and p.pid == 0x0FC4:
-            return p.device
-    return None
-
-
-def find_uvc_node():
-    """Video node belonging to the AS-DT1 (not some other camera on the bus)."""
-    import subprocess
-    for node in sorted(glob.glob("/dev/video*")):
-        try:
-            out = subprocess.run(
-                ["udevadm", "info", "--query=property", "-n", node],
-                capture_output=True, text=True, timeout=5).stdout
-        except Exception:
-            continue
-        if "ID_VENDOR_ID=054c" in out and "ID_MODEL_ID=0fc4" in out:
-            # only capture nodes can be read; metadata nodes cannot
-            if "ID_V4L_CAPABILITIES=:capture:" in out:
-                return node
-    return None
 
 
 def show():

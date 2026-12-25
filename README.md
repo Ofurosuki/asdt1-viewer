@@ -35,10 +35,10 @@ asdt1-viewer/                    # this repo
 ```
 
 Note the ZIP is named `...Ver1-01` but unpacks to a `...Ver1.01` directory;
-the viewers resolve `viewer/../SDK_for_AS-DT1_Ver1.01/application/src`, so
-rename it if your archive differs. They import `API.as_dt1_api_pcd` /
-`API.as_dt1_api_hist` from that path, and fail at startup with
-`ModuleNotFoundError: No module named 'API'` if it is missing or misplaced.
+rename it if your archive differs. The waveform viewer, replay and mode switch
+also find the SDK next to this repository, or wherever `ASDT1_SDK` points. The
+point cloud viewer only looks at the repository root, and fails at startup with
+`ModuleNotFoundError: No module named 'API'` if the SDK is not there.
 
 Dependencies are managed with [uv](https://docs.astral.sh/uv/):
 
@@ -46,8 +46,44 @@ Dependencies are managed with [uv](https://docs.astral.sh/uv/):
 uv sync
 ```
 
-Linux only: the viewers open `/dev/ttyACM*` and `/dev/video*` directly and use
-`udevadm` to tell the AS-DT1 apart from other cameras on the bus.
+The waveform viewer, recording and replay run on Linux and macOS. On Linux they
+open `/dev/ttyACM*` and `/dev/video*` directly and use `udevadm` to tell the
+AS-DT1 apart from other cameras on the bus; see [macOS](#macos) for the
+differences there.
+
+## macOS
+
+The commands are the same as on Linux, and no driver is needed:
+
+```bash
+uv run python viewer/asdt1_mode.py --show
+uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures
+```
+
+macOS treats the AS-DT1 as a camera, so the first run asks for camera access for
+the terminal app. If it was refused, allow it under System Settings > Privacy &
+Security > Camera and restart the terminal.
+
+What differs from Linux (`viewer/asdt1_capture.py`):
+
+- **Capture** goes through AVFoundation in the camera's native YUY2 format, which
+  hands over the 403200 bytes per frame unchanged. OpenCV is not used, because
+  its macOS backend converts to BGR and that destroys the histogram data.
+- **`--interval`** is sent as the CDC command `fsync`, since macOS does not expose
+  the UVC exposure control. The intervals are the same, and it sticks until the
+  device reboots.
+- **Recording** runs off the capture thread, so dragging or resizing the window
+  does not lose frames.
+- **Frame timestamps** are the capture times macOS assigns, not the times Python
+  received the frame. They are far steadier (0.03 ms against several ms) but
+  about 29 ms earlier relative to the IMU blocks than on Linux. To align IMU and
+  histogram, use the `0x6C` trigger samples rather than these timestamps.
+
+Measured on an Apple silicon MacBook Air over USB High Speed: 30.0 fps with no
+dropped frames, checked against the sensor's own clock in the frame metadata.
+
+The point cloud viewer (CDC mode) has not been tried on macOS; it needs at least
+`--port /dev/cu.usbmodem...`.
 
 ## The two modes are exclusive
 
@@ -168,9 +204,11 @@ if the decoding here changes later.
 **IMU is captured too.** In HIST mode the histogram arrives over UVC but the
 IMU is emitted on the *CDC* interface (manual p.31), so the recorder reads both
 and interleaves them in one file. The IMU only streams while the measurement
-cycle is running, so it is started after the UVC stream is live. Samples arrive
-at ~150 Hz; those with header `0x6C` coincide with a measurement trigger and
-are what you align IMU to histogram frames with. Measured from a recording:
+cycle is running, so it is started after the UVC stream is live, and the recorder
+switches the output to `format binary imu` for as long as it records. Samples
+arrive at ~100 Hz, one block per histogram frame; those with header `0x6C`
+coincide with a measurement trigger and are what you align IMU to histogram
+frames with. Measured from a recording:
 `|a| = 9.78 ± 0.01 m/s²` at rest with gyro ≈ 0. Disable with `--no-imu`, or
 point it elsewhere with `--cdc-port`.
 
@@ -289,5 +327,5 @@ your device or range mode differs.
 
 ## Permissions
 
-The CDC port needs the `dialout` group. The UVC node is normally granted to the
-logged-in user by a udev ACL; if not, add yourself to `video`.
+On Linux, the CDC port needs the `dialout` group. The UVC node is normally
+granted to the logged-in user by a udev ACL; if not, add yourself to `video`.

@@ -11,7 +11,6 @@ Right : the 144-bin ToF histogram for the selected measurement point, with the
   uv run python viewer/asdt1_waveform_viewer.py
 """
 import argparse
-import glob
 import os
 import queue
 import struct
@@ -20,9 +19,11 @@ import sys
 import threading
 import time
 
-import cv2
 import numpy as np
 import pygame
+
+from asdt1_capture import (INTERVAL_MS, add_sdk_to_path, find_cdc_port,
+                           find_uvc_node, open_capture, read_until_quiet)
 
 GRID = 24
 N_POINTS = GRID * GRID
@@ -66,10 +67,7 @@ ACCENT = (90, 170, 255)
 INVALID = (60, 60, 68)
 PEAK_COLS = [(255, 96, 96), (255, 190, 60), (120, 220, 140)]
 
-SDK_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "..", "SDK_for_AS-DT1_Ver1.01", "application", "src")
-sys.path.insert(0, os.path.normpath(SDK_SRC))
-from API.as_dt1_api_pcd import as_dt1_api_pcd  # noqa: E402
+add_sdk_to_path()
 from API.as_dt1_api_hist import as_dt1_api_hist  # noqa: E402
 
 
@@ -82,19 +80,6 @@ def turbo(t):
 
 
 TURBO_LUT = [turbo(i / 255.0) for i in range(256)]
-
-
-def find_uvc_node():
-    for node in sorted(glob.glob("/dev/video*")):
-        try:
-            out = subprocess.run(["udevadm", "info", "--query=property", "-n", node],
-                                 capture_output=True, text=True, timeout=5).stdout
-        except Exception:
-            continue
-        if ("ID_VENDOR_ID=054c" in out and "ID_MODEL_ID=0fc4" in out
-                and "ID_V4L_CAPABILITIES=:capture:" in out):
-            return node
-    return None
 
 
 class HistFrame:
@@ -151,6 +136,10 @@ class ImuReader:
     CDC interface (API manual p.31), between BEGIN IMU / END markers, as
     16-byte big-endian records. It only flows while the measurement cycle is
     running, so this must be started after the UVC stream is live.
+
+    The device only sends it when its output format is "binary imu", which is
+    not the default, so that is set here and the previous format put back on
+    close. The setting is volatile either way: a reboot restores flformat.
     """
 
     def __init__(self, port, on_block=None):
@@ -161,6 +150,8 @@ class ImuReader:
         self.error = None
         self._stop = threading.Event()
         self._ser = None
+        self._restore = None
+        self._skip_first = True
         self._buf = b""
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -169,8 +160,7 @@ class ImuReader:
         try:
             import serial
             self._ser = serial.Serial(self.port, 0, timeout=0.3)
-            time.sleep(0.2)
-            self._ser.reset_input_buffer()
+            self._enable_imu()
         except Exception as exc:
             self.error = str(exc)
             return
@@ -185,6 +175,19 @@ class ImuReader:
             except Exception as exc:
                 self.error = str(exc)
                 return
+
+    def _enable_imu(self):
+        read_until_quiet(self._ser)
+        self._ser.write(b"format\r")
+        now = read_until_quiet(self._ser)              # e.g. "ascii imuoff"
+        for fmt in (b"ascii", b"binary", b"binz"):
+            if fmt in now:
+                self._restore = b"format " + fmt + (b" imu" if b"imuon" in now else b"")
+        # Off, then on: the first block after that holds up to 1.25 s of samples
+        # (and their triggers) from before the recording, and _drain drops it.
+        self._ser.write(b"format ascii\r")
+        read_until_quiet(self._ser)
+        self._ser.write(b"format binary imu\r")
 
     def _drain(self):
         # keep whole BEGIN..END blocks, leave any partial tail in the buffer
@@ -204,6 +207,9 @@ class ImuReader:
             if body.endswith(b"\r\n"):
                 body = body[:-2]
             self._buf = self._buf[j + 3:]
+            if self._skip_first:
+                self._skip_first = False
+                continue
             self.blocks += 1
             self.samples += sum(1 for k in range(len(body) // 16)
                                 if body[k * 16] in (IMU_HDR_NORMAL, IMU_HDR_FSYNC))
@@ -215,6 +221,8 @@ class ImuReader:
         self._thread.join(timeout=2.0)
         try:
             if self._ser:
+                self._ser.write((self._restore or b"format ascii") + b"\r")
+                read_until_quiet(self._ser)
                 self._ser.close()
         except Exception:
             pass
@@ -285,11 +293,14 @@ class Recorder:
                 self._err = str(exc)
                 break
 
-    def add(self, buf, kind=b"FRM\x00"):
+    def add(self, buf, kind=b"FRM\x00", ts=None):
+        """Queue one record. ts is a time.monotonic() value, default now."""
         if self._err:
             return
+        if ts is None:
+            ts = time.monotonic()
         try:
-            self.q.put_nowait((time.monotonic() - self._t0, buf, kind))
+            self.q.put_nowait((ts - self._t0, buf, kind))
         except queue.Full:
             self.dropped += 1
 
@@ -508,14 +519,16 @@ def draw_plot(surf, font, lay, frame, sel, mm_per_bin, logscale, nbins, bin0=BIN
 
 def main():
     ap = argparse.ArgumentParser(description="AS-DT1 full-waveform viewer")
-    ap.add_argument("--node", default=None, help="UVC node (default: auto-detect)")
+    ap.add_argument("--node", default=None,
+                    help="UVC node; on macOS the camera's unique ID (default: auto-detect)")
     ap.add_argument("--flmode", default="30mstd", choices=sorted(BIN_NS),
                     help="range mode the device is in (sets the bin interval)")
     ap.add_argument("--max-range", type=float, default=5.0)
     ap.add_argument("--no-imu", action="store_true",
                     help="do not capture IMU from the CDC port while recording")
-    ap.add_argument("--cdc-port", default="/dev/ttyACM0",
-                    help="CDC port the IMU is read from during HIST capture")
+    ap.add_argument("--cdc-port", default=None,
+                    help="CDC port the IMU is read from during HIST capture "
+                         "(default: auto-detect)")
     ap.add_argument("--record-dir", default=".",
                     help="where [r] writes recordings (default: current dir)")
     ap.add_argument("--record", action="store_true",
@@ -542,21 +555,20 @@ def main():
 
     mm_per_bin = BIN_NS[args.flmode] * C_MM_PER_NS / 2.0
 
+    args.cdc_port = args.cdc_port or find_cdc_port() or "/dev/ttyACM0"
     hist_api = as_dt1_api_hist()
-    cap = cv2.VideoCapture(node, cv2.CAP_V4L2)
-    if not cap.isOpened():
-        sys.exit("could not open {0}".format(node))
-    cap.set(cv2.CAP_PROP_FORMAT, -1)
-    cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
-    # A fresh HIST boot free-runs at 500 ms/frame; this control sets the
+    # A fresh HIST boot free-runs at 500 ms/frame; opening the stream sets the
     # measurement interval (see "Setting the Frame Rate using the UVC Protocol").
-    hist_api.uvc_set_fsync(cap, args.interval)
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cap = open_capture(node, args.interval, args.cdc_port)
+    height = cap.height
     numbank = 24 if height == 504 else (6 if height == 126 else 12)
-    interval_ms = {0: 1000.0, -1: 500.0, -2: 250.0, -3: 125.0, -4: 62.5, -5: 31.25}
+    if cap.width * height * 2 != numbank * BANK_STRIDE:
+        cap.release()
+        sys.exit("{0}x{1} frames do not hold a whole measurement; the device needs "
+                 "flbank 1".format(cap.width, height))
     print("node {0}  {1}x{2}  banks={3}  {4:.1f} mm/bin  bin0={5}  interval {6}ms".format(
-        node, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), height, numbank, mm_per_bin,
-        args.bin_offset, interval_ms[args.interval]))
+        node, cap.width, height, numbank, mm_per_bin,
+        args.bin_offset, INTERVAL_MS[args.interval]))
 
     pygame.init()
     screen = pygame.display.set_mode((WIN_W, WIN_H), pygame.RESIZABLE)
@@ -577,7 +589,7 @@ def main():
         path = os.path.join(args.record_dir, name)
         meta = {"node": node, "banks": numbank, "mm_per_bin": round(mm_per_bin, 3),
                 "bin_offset": args.bin_offset, "flmode": args.flmode,
-                "interval_ms": interval_ms[args.interval], "frame_bytes": numbank * BANK_STRIDE,
+                "interval_ms": INTERVAL_MS[args.interval], "frame_bytes": numbank * BANK_STRIDE,
                 "imu": not args.no_imu, "cdc_port": args.cdc_port,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
         try:
@@ -586,6 +598,7 @@ def main():
         except Exception as exc:
             print("cannot record: {0}".format(exc))
             return None
+        cap.recorder = r
         print("recording -> {0}".format(path))
         return r
 
@@ -601,6 +614,7 @@ def main():
         return rd
 
     def stop_rec(r, rd):
+        cap.recorder = None
         if rd is not None:
             rd.close()
         n, drop, nbytes = r.close()
@@ -700,14 +714,9 @@ def main():
                 else:
                     far_sl.value = min(near_sl.value + 0.05, far_sl.hi)
 
-            ret, raw = cap.read()
+            ret, d = cap.read()      # also hands the frame to the recorder
             if ret:
-                d = np.frombuffer(raw, dtype=np.uint8).ravel()
-                if d.size >= numbank * BANK_STRIDE:
-                    frame.update(d, numbank)
-                    if rec is not None:
-                        # copy: the capture buffer is reused by the next read
-                        rec.add(d.tobytes())
+                frame.update(d, numbank)
 
             if rec is not None and args.record_seconds > 0 and \
                     rec.seconds >= args.record_seconds:
