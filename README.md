@@ -83,7 +83,7 @@ reflectivity at the centre of the view. It depends on the range mode:
 
 | Range mode | Distance | Points | Max fps | Bin width | Histogram length |
 |---|---|---|---|---|---|
-| `20M` | 0.3–20 m | 576 | 30 | 1.11 ns (166 mm) | 24.0 m |
+| `20M` | 0.3–20 m | 576, each measured twice | 30 | 1.11 ns (166 mm) | 24.0 m |
 | `30MSTD` (default) | 0.3–30 m | 576 | 30 | 1.67 ns (250 mm) | 36.0 m |
 | `30M15F` | 0.3–30 m | 576 | 15 | 1.67 ns (250 mm) | 36.0 m |
 | `30M30F` | 0.3–30 m | 288, even rows only | 30 | 1.67 ns (250 mm) | 36.0 m |
@@ -92,6 +92,12 @@ reflectivity at the centre of the view. It depends on the range mode:
 The indoor figure is for `40M` at up to 1,000 lx, the outdoor one for `30M15F` at
 up to 40,000 lx. The histogram starts about 1 m before distance zero in `30MSTD`, so
 it reaches that much less far than its length.
+
+**`20M` measures every point twice per frame**, first at low and then at high
+laser power, about 1.15 ms apart. Low power is for near targets and high power for
+far ones. The viewer shows low power up to 2 m and high power beyond, and a `.b2`
+keeps [both histograms](docs/data-format.md#20m-exports). The frame rate stays at
+30 fps, but a `.rec` is twice as large, ~1.45 GB/min.
 
 `30MSTD` and `20M` have been tried with this repository, the others have not. See
 [range modes](docs/usage.md#range-modes) for how to switch.
