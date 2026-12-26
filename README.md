@@ -20,7 +20,7 @@ uv sync
 uv run python viewer/asdt1_mode.py hist
 
 # 2. Live view. Press r to start and stop recording, q to quit
-uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures
+uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures --convert
 
 # 3. Play a recording back
 uv run python viewer/asdt1_replay.py ~/captures/asdt1_YYYYMMDD_HHMMSS.rec
@@ -31,7 +31,7 @@ What to add to step 2:
 | Option | Result |
 |---|---|
 | (none) | `.rec`: raw data, can be played back, ~730 MB/min |
-| `--convert` | `.b2`: Blosc2 arrays for analysis, ~4x smaller. **The `.rec` is deleted** once verified, and a `.b2` cannot be played back |
+| `--convert`(recommended) | `.b2`: Blosc2 arrays for analysis, ~4x smaller. **The `.rec` is deleted** once verified, and a `.b2` cannot be played back |
 | `--convert --keep-rec` | both |
 
 If the sensor cannot be opened:
