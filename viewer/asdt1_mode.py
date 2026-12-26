@@ -13,10 +13,8 @@ import argparse
 import sys
 import time
 
-from asdt1_capture import add_sdk_to_path, find_cdc_port, find_uvc_node
-
-add_sdk_to_path()
-from API.as_dt1_api_pcd import as_dt1_api_pcd  # noqa: E402
+from asdt1_capture import find_cdc_port, find_uvc_node
+from sony_sdk.as_dt1_api_pcd import as_dt1_api_pcd
 
 REBOOT_WAIT = 8.0
 

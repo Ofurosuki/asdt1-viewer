@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Simple AS-DT1 depth viewer built on the Sony AS-DT1 SDK.
+"""Simple AS-DT1 depth viewer built on Sony's AS-DT1 Python API.
 
 Shows the 24x24 point cloud as a depth-coloured image. Two sliders set the
 near/far distance that the colour map is stretched over.
@@ -8,18 +8,12 @@ near/far distance that the colour map is stretched over.
   python3 asdt1_simple_viewer.py [--port /dev/ttyACM0] [--cycle 100]
 """
 import argparse
-import os
 import sys
 
 import numpy as np
 import pygame
 
-SDK_SRC = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "..", "SDK_for_AS-DT1_Ver1.01", "application", "src",
-)
-sys.path.insert(0, os.path.normpath(SDK_SRC))
-from API.as_dt1_api_pcd import as_dt1_api_pcd  # noqa: E402
+from sony_sdk.as_dt1_api_pcd import as_dt1_api_pcd
 
 GRID = 24                      # sensor is a 24x24 measurement-point array
 N_POINTS = GRID * GRID

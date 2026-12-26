@@ -7,7 +7,9 @@
 - [Raw frame layout](#raw-frame-layout)
 - [Bank and row order](#bank-and-row-order)
 
-Page numbers refer to Sony's *AS-DT1 API Manual*, version 1.01, in the SDK.
+Page numbers refer to Sony's *AS-DT1 API Manual*, version 1.01, in the
+[SDK download](https://www.image-sensing-solutions.eu/general-software-downloads.html)
+(sign-in required).
 
 ## `.b2` export
 
@@ -70,8 +72,9 @@ IMU output begins a little after the first frame, and our recordings hold 7 or 8
 fewer triggers than frames. The `.rec` keeps the host time of every IMU block,
 which is enough to match a block to its frame; the `.b2` does not.
 
-The trigger is the start of the frame. For the time of a single point, add the
-time of its [bank](#bank-and-row-order).
+The trigger is the start of the frame. For the time of a single point, add its
+[bank number](#bank-and-row-order) times 2.44 ms (in 30MSTD). Any fixed delay
+between the trigger and bank 0 has not been measured.
 
 Scales: 8192 per g, 65.536 per dps, and `temp / 2.07 + 25` for °C (p.32). The IMU
 only sends data while the sensor is measuring, one block per frame.
@@ -155,7 +158,9 @@ A frame is `banks x 33600` bytes. Each bank is 50 lines of 672 bytes (p.25):
 | 2–49 | one measurement point each |
 
 The bank's EBD line carries its own timestamp from the ranging clock, in 0.5 µs
-steps. It is in the `.rec` but not in the `.b2`.
+steps. It is in the `.rec` but not in the `.b2`. This clock stops between frames:
+it advances 30.04 ms per frame whether frames are 33 ms or 125 ms apart. Use it
+within a frame only.
 
 A measurement point is 168 32-bit words (p.28):
 
@@ -182,13 +187,12 @@ order (p.11):
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Rows | 0, 2 | 12, 14 | 4, 6 | 16, 18 | 8, 10 | 20, 22 | 1, 3 | 13, 15 | 5, 7 | 17, 19 | 9, 11 | 21, 23 |
 
-In 30MSTD a frame takes about 31 ms (p.8), so banks are about 2.6 ms apart. 30M30F
-measures only banks 0 to 5.
+In 30MSTD the banks start 2.44 ms apart, measured from the bank timestamps, so a
+frame takes about 30 ms. 30M30F measures only banks 0 to 5.
 
-In code, `_MPDATATBL[bank * 48 + i]` in the SDK's `as_dt1_api_hist` gives the
-position in the 24x24 image, and is the mapping to use. Its inverse,
-`_xyDataTbl`, goes from image position to record, and scrambles the rows if used
-here.
+In code, `POINT_ORDER[bank * 48 + i]` in `viewer/asdt1_waveform_viewer.py` gives
+the position in the 24x24 image. It is the same table as `_MPDATATBL` in Sony's
+SDK.
 
 Odd rows sit half a column to the right of even rows, and all the viewers draw
 them that way. The beam spacing in the README was fitted to the Z / radial ratio

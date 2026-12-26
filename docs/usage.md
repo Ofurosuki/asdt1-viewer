@@ -6,7 +6,6 @@
 - [Recording](#recording)
 - [Replay and export](#replay-and-export)
 - [Point cloud viewer](#point-cloud-viewer-cdc-mode)
-- [SDK location](#sdk-location)
 
 ## Sensor modes
 
@@ -31,7 +30,7 @@ In HIST mode a CDC port still appears, but it does **not** serve point-cloud
 captures: `com_capture_pcd()` blocks forever. Switch modes rather than expecting
 both to work at once.
 
-> The SDK's own `com_change_flstart()` is not used: it enumerates UVC devices
+> Sony's own `com_change_flstart()` is not used: it enumerates UVC devices
 > through `v4l2-ctl`, which is not always installed. The same applies to opening
 > a device by serial number, so the viewers take a port or node instead.
 
@@ -176,14 +175,3 @@ window the colour map is stretched over; points outside saturate at the ends.
 Cells with no return are drawn as hollow outlines.
 
 Keys: `a` auto-range, `q` quit. Options: `--port`, `--cycle`, `--max-range`.
-
-## SDK location
-
-The waveform viewer, replay and mode switch look for the SDK in this order: the
-directory `ASDT1_SDK` points to, the root of this repository, then next to the
-repository. The point cloud viewer only looks at the repository root, and fails
-at startup with `ModuleNotFoundError: No module named 'API'` if the SDK is not
-there.
-
-Sony's download page also has `ASDT1_viewer_2-0-0.zip`, its own prebuilt viewer.
-It is not needed here.

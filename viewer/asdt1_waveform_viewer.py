@@ -22,8 +22,8 @@ import time
 import numpy as np
 import pygame
 
-from asdt1_capture import (INTERVAL_MS, add_sdk_to_path, find_cdc_port,
-                           find_uvc_node, open_capture, read_until_quiet)
+from asdt1_capture import (INTERVAL_MS, find_cdc_port, find_uvc_node,
+                           open_capture, read_until_quiet)
 
 GRID = 24
 N_POINTS = GRID * GRID
@@ -35,6 +35,12 @@ REC_STRIDE = 672          # bytes per measurement point
 BANK_STRIDE = 33600       # bytes per bank
 MP_PER_BANK = 48
 EBD_MAGIC = 0xA500AA0A
+# A bank measures two rows of the image, r and r + 2. This is r for each bank in
+# the order the sensor sends them (API manual p.11).
+BANK_FIRST_ROW = (0, 12, 4, 16, 8, 20, 1, 13, 5, 17, 9, 21)
+# POINT_ORDER[bank * MP_PER_BANK + mp] = row * GRID + col
+POINT_ORDER = np.array([row * GRID + col for first in BANK_FIRST_ROW
+                        for row in (first, first + 2) for col in range(GRID)])
 
 # word offsets inside a measurement-point record (see API manual p.28)
 OFF_NOISE = 149
@@ -67,9 +73,6 @@ ACCENT = (90, 170, 255)
 INVALID = (60, 60, 68)
 PEAK_COLS = [(255, 96, 96), (255, 190, 60), (120, 220, 140)]
 
-add_sdk_to_path()
-from API.as_dt1_api_hist import as_dt1_api_hist  # noqa: E402
-
 
 def turbo(t):
     t = float(np.clip(t, 0.0, 1.0))
@@ -85,12 +88,7 @@ TURBO_LUT = [turbo(i / 255.0) for i in range(256)]
 class HistFrame:
     """Decodes one raw UVC frame into bins / peaks, laid out as the 24x24 image."""
 
-    def __init__(self, api_hist):
-        # _MPDATATBL[linear mp index] -> position in the 24x24 presentation grid.
-        # Banks are interleaved across the image (bank0 mp0-23 is one row, the
-        # next 24 land 12 rows away), so the raw order is not scanline order.
-        # _xyDataTbl is the inverse table and gives an interleaved image here.
-        self.xy_tbl = np.asarray(api_hist._MPDATATBL)
+    def __init__(self):
         self.bins = np.zeros((N_POINTS, N_BINS), np.int64)
         self.noise = np.zeros(N_POINTS)
         self.peaks = np.zeros((N_POINTS, 3, 3))   # [pt][peak][radial_mm, height, err]
@@ -103,7 +101,7 @@ class HistFrame:
         for bank in range(numbank):
             for mp in range(MP_PER_BANK):
                 o = bank * BANK_STRIDE + REC_STRIDE * (mp + 2)
-                idx = self.xy_tbl[bank * MP_PER_BANK + mp]
+                idx = POINT_ORDER[bank * MP_PER_BANK + mp]
                 w = d[o:o + N_BINS * 4].reshape(N_BINS, 4).astype(np.uint32)
                 self.bins[idx] = (w[:, 0] | w[:, 1] << 8 | w[:, 2] << 16 | w[:, 3] << 24) & 0x3FFFF
                 self.noise[idx] = self._u(d, o + OFF_NOISE * 4) / 4.0
@@ -556,7 +554,6 @@ def main():
     mm_per_bin = BIN_NS[args.flmode] * C_MM_PER_NS / 2.0
 
     args.cdc_port = args.cdc_port or find_cdc_port() or "/dev/ttyACM0"
-    hist_api = as_dt1_api_hist()
     # A fresh HIST boot free-runs at 500 ms/frame; opening the stream sets the
     # measurement interval (see "Setting the Frame Rate using the UVC Protocol").
     cap = open_capture(node, args.interval, args.cdc_port)
@@ -577,7 +574,7 @@ def main():
     font = pygame.font.SysFont("dejavusans", 13)
     clock = pygame.time.Clock()
 
-    frame = HistFrame(hist_api)
+    frame = HistFrame()
     sel = 12 * GRID + 12
     logscale = False
     rec = None

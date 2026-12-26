@@ -2,7 +2,7 @@
 
 View, record and replay the Sony AS-DT1 LiDAR depth sensor, including its full
 waveform: a 144-bin time-of-flight histogram for each of 576 points, at 30 fps.
-Runs on Linux and macOS, on top of Sony's SDK.
+Runs on Linux and macOS.
 
 [Quick start](#quick-start) · [Setup](#setup) · [Scan pattern](#scan-pattern) ·
 [Specifications](#specifications) · [Range](#range) · [IMU](#imu) ·
@@ -36,35 +36,20 @@ Python, is in [docs/usage.md](docs/usage.md).
 
 ## Setup
 
-1. **Get the SDK.** It is Sony's to distribute, so it is not in this repository.
-   Sign in at Sony's
-   [download page](https://www.image-sensing-solutions.eu/general-software-downloads.html)
-   and take `SDK_for_AS-DT1_Ver1-01.zip` (73 MB) under **LiDAR**. Without signing
-   in, the link quietly returns a ~25 KB HTML page instead of the ZIP.
-
-2. **Unpack it at the root of this repository.** The directory must be named
-   `SDK_for_AS-DT1_Ver1.01`, with a dot:
-
-   ```
-   asdt1-viewer/
-   ├── viewer/
-   └── SDK_for_AS-DT1_Ver1.01/
-       └── application/src/API/
-   ```
-
-   To keep it elsewhere, see [SDK location](docs/usage.md#sdk-location).
-
-3. **Install the dependencies** with [uv](https://docs.astral.sh/uv/):
+1. **Install the dependencies** with [uv](https://docs.astral.sh/uv/):
 
    ```bash
    uv sync
    ```
 
-4. **Allow access to the sensor.**
+2. **Allow access to the sensor.**
    - Linux: add yourself to the `dialout` group for the serial port. The video
      device is normally granted to the logged-in user; if not, add `video` too.
    - macOS: accept the camera prompt on the first run. If it was refused, see
      [docs/macos.md](docs/macos.md).
+
+Sony's SDK does not need to be installed. The two files used from it are in
+[viewer/sony_sdk](viewer/sony_sdk), under Sony's MIT License.
 
 ## Scan pattern
 
@@ -159,5 +144,6 @@ needed.
 
 Specifications are from Sony's
 [AS-DT1 catalogue, June 2026](https://www.sony.jp/lidar-depth-sensor/download/pdf/AS-DT1_catalog_202606.pdf)
-(Japanese) and the API manual in the SDK, unless marked as measured. Measured
+(Japanese) and the API manual in
+[Sony's SDK](https://www.image-sensing-solutions.eu/general-software-downloads.html), unless marked as measured. Measured
 values are from one unit in `30MSTD`.

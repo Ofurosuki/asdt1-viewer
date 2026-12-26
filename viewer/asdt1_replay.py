@@ -23,7 +23,6 @@ import pygame
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import asdt1_waveform_viewer as V  # noqa: E402
-from API.as_dt1_api_hist import as_dt1_api_hist  # noqa: E402
 
 
 def load_meta(path):
@@ -99,7 +98,7 @@ def cmd_b2nd(path, out, max_frames=0):
     """
     _, info, gen = load_meta(path)
     banks = info.get("banks", 12)
-    frame = V.HistFrame(as_dt1_api_hist())
+    frame = V.HistFrame()
 
     if os.path.isdir(out):
         shutil.rmtree(out)
@@ -163,7 +162,7 @@ def verify_b2nd(rec_path, out):
     meta, a = open_b2nd(out)
     _, info, gen = load_meta(rec_path)
     banks = info.get("banks", 12)
-    frame = V.HistFrame(as_dt1_api_hist())
+    frame = V.HistFrame()
     bins, peaks, zs, ts_a = a["bins"], a["peaks"], a["z"], a["t"][:]
     i = 0
     imu = []
@@ -216,7 +215,7 @@ def cmd_play(path, loop, fps):
     clock = pygame.time.Clock()
     lay = V.Layout(V.WIN_W, V.WIN_H)
 
-    frame = V.HistFrame(as_dt1_api_hist())
+    frame = V.HistFrame()
     sel = 12 * V.GRID + 12
     logscale = False
     paused = False

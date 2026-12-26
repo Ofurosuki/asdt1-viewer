@@ -29,7 +29,11 @@ The macOS capture path is in `viewer/asdt1_capture.py`.
 Measured on an Apple silicon MacBook Air over USB High Speed: 30.0 fps with no
 dropped frames, checked against the sensor's own clock in the frame metadata.
 
-## Not tried
+## Point cloud viewer
 
-The point cloud viewer (CDC mode) has not been tried on macOS; it needs at least
-`--port /dev/cu.usbmodem...`.
+It works in CDC mode, but does not find the port by itself. Pass the one that
+`asdt1_mode.py --show` prints:
+
+```bash
+uv run python viewer/asdt1_simple_viewer.py --port /dev/cu.usbmodem...
+```

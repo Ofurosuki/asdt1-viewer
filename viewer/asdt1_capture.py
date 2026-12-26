@@ -13,7 +13,6 @@ so any colour conversion on the way in destroys them.
           of through the UVC exposure control.
 """
 import glob
-import os
 import subprocess
 import sys
 import threading
@@ -24,29 +23,8 @@ import numpy as np
 USB_VID, USB_PID = 0x054C, 0x0FC4
 IS_MAC = sys.platform == "darwin"
 
-SDK_NAME = "SDK_for_AS-DT1_Ver1.01"
-
 # --interval value (the UVC exposure setting, manual p.22) -> milliseconds
 INTERVAL_MS = {0: 1000.0, -1: 500.0, -2: 250.0, -3: 125.0, -4: 62.5, -5: 31.25}
-
-
-def add_sdk_to_path():
-    """Make the Sony SDK's `API` package importable.
-
-    Looks at $ASDT1_SDK, then in this repository, then next to it.
-    """
-    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    roots = [os.path.join(repo, SDK_NAME),
-             os.path.join(os.path.dirname(repo), SDK_NAME)]
-    if os.environ.get("ASDT1_SDK"):
-        roots.insert(0, os.path.expanduser(os.environ["ASDT1_SDK"]))
-    for root in roots:
-        src = os.path.join(root, "application", "src")
-        if os.path.isdir(os.path.join(src, "API")):
-            sys.path.insert(0, src)
-            return src
-    sys.exit("Sony AS-DT1 SDK not found. Looked in:\n  {0}\n"
-             "See README.md (Setup), or set ASDT1_SDK.".format("\n  ".join(roots)))
 
 
 def find_cdc_port():
