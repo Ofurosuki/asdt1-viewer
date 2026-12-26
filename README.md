@@ -3,6 +3,48 @@
 Simple viewers for the Sony AS-DT1 LiDAR depth sensor, built on the bundled SDK
 (`SDK_for_AS-DT1_Ver1.01/application/src`).
 
+## Quick start
+
+View, record and replay the full waveform. The commands are the same on Linux
+and macOS; do the [Setup](#setup) first, then plug the sensor in over USB.
+
+```bash
+# 1. Put the sensor in full-waveform mode (does nothing if it already is)
+uv run python viewer/asdt1_mode.py hist
+
+# 2. Live view. Press r to start and stop recording, q to quit
+uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures
+
+# 3. Play a recording back
+uv run python viewer/asdt1_replay.py ~/captures/asdt1_YYYYMMDD_HHMMSS.rec
+```
+
+What to add to step 2:
+
+| Option | Result |
+|---|---|
+| (none) | `.rec`: raw data, can be played back, ~730 MB/min |
+| `--convert` | `.b2`: Blosc2 arrays for analysis, ~4x smaller. **The `.rec` is deleted** once verified, and a `.b2` cannot be played back |
+| `--convert --keep-rec` | both |
+| `--record --record-seconds 10` | starts recording at once, then stops and exits after 10 s |
+
+To convert a `.rec` later (the `.rec` is kept):
+
+```bash
+uv run python viewer/asdt1_replay.py rec.rec --b2nd out.b2
+```
+
+To read a `.b2`, with `viewer/` on the Python path:
+
+```python
+from asdt1_replay import open_b2nd
+meta, a = open_b2nd("out.b2")
+wave = a["bins"][150, 300, :]   # frame 150, point 300: 144 bins
+```
+
+More in [Recording](#recording) and [Replaying](#replaying). For the point cloud
+instead of the waveform, see [the two modes](#the-two-modes-are-exclusive).
+
 ## Setup
 
 The Sony AS-DT1 SDK is **not** included in this repository — it is Sony's to
@@ -182,7 +224,7 @@ uv run python viewer/asdt1_waveform_viewer.py --record-dir ~/captures --convert
 
 With `--convert`, each finished recording is decoded to a `.b2` (see
 [Replaying](#replaying)) in a child process and the `.rec` is deleted, which
-keeps the ~4x larger raw file from piling up at 11 MB/s. Conversion runs off
+keeps the ~4x larger raw file from piling up at 12 MB/s. Conversion runs off
 the capture thread, so the viewer keeps rendering and you can record again
 immediately; quitting waits for any still running.
 
@@ -212,7 +254,7 @@ frames with. Measured from a recording:
 `|a| = 9.78 ± 0.01 m/s²` at rest with gyro ≈ 0. Disable with `--no-imu`, or
 point it elsewhere with `--cdc-port`.
 
-That costs about **11 MB/s** (403200 B per frame at 30 fps, ~660 MB/min), so
+That costs about **12 MB/s** (403200 B per frame at 30 fps, ~730 MB/min), so
 check the free space before a long capture. The write runs on a background
 thread with a bounded queue: if the disk cannot keep up it drops frames and
 counts them rather than stalling the viewer. Measured on this machine, a 5 s
