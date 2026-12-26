@@ -42,7 +42,12 @@ BANK_FIRST_ROW = (0, 12, 4, 16, 8, 20, 1, 13, 5, 17, 9, 21)
 POINT_ORDER = np.array([row * GRID + col for first in BANK_FIRST_ROW
                         for row in (first, first + 2) for col in range(GRID)])
 
+# 20M mode sends every bank twice, at low and at high laser power
+BANKS_20M = 24
+LOW_POWER_MAX_MM = 2000
+
 # word offsets inside a measurement-point record (see API manual p.28)
+OFF_BINS = 1
 OFF_NOISE = 149
 OFF_P1_RADIAL, OFF_P1_X, OFF_P1_Y, OFF_P1_Z, OFF_P1_H, OFF_P1_ERR = 150, 151, 152, 153, 154, 155
 OFF_P2_RADIAL, OFF_P2_H, OFF_P2_ERR = 156, 160, 161
@@ -53,10 +58,13 @@ BIN_NS = {"30mstd": 1.67, "30m15f": 1.67, "30m30f": 1.67, "40m": 2.22, "20m": 1.
 C_MM_PER_NS = 299.792458
 # Bin 0 is not distance zero: the histogram starts before the ranging origin
 # (laser emission + internal delay). Measured against the sensor's own "nth Peak
-# radial" field over 1830 strong near-field returns: 5.067 bins, std 0.085
-# (a free slope+intercept fit independently put the zero crossing at 4.98).
+# radial" field over 1830 strong near-field returns: 4.067 bins, std 0.085
+# (a free slope+intercept fit independently put the zero crossing at 3.98).
 # The manual does not document this value; override with --bin-offset.
-BIN_ZERO_OFFSET = 5.07
+BIN_ZERO_OFFSET = 4.07
+# In 20M it depends on the laser power: (low, high), each measured over the
+# distances it is used for.
+BIN_ZERO_OFFSET_20M = (3.78, 3.16)
 
 MARGIN = 16
 PANEL_H = 160          # slider strip below the map
@@ -86,38 +94,82 @@ TURBO_LUT = [turbo(i / 255.0) for i in range(256)]
 
 
 class HistFrame:
-    """Decodes one raw UVC frame into bins / peaks, laid out as the 24x24 image."""
+    """Decodes one raw UVC frame into bins / peaks, laid out as the 24x24 image.
+
+    In 20M mode every bank is measured twice, at low and then at high laser
+    power. bins/noise/peaks/z hold the one chosen for each point, `power` says
+    which (0 low, 1 high), and `other` has the bins/peaks/z that were not chosen.
+    In the other modes there is one measurement, and `power` and `other` are None.
+    """
 
     def __init__(self):
         self.bins = np.zeros((N_POINTS, N_BINS), np.int64)
         self.noise = np.zeros(N_POINTS)
         self.peaks = np.zeros((N_POINTS, 3, 3))   # [pt][peak][radial_mm, height, err]
         self.z = np.zeros(N_POINTS)
+        self.power = None
+        self.other = None
         self.ebd_ok = False
 
     def update(self, d, numbank):
-        ebd = int(d[3]) << 24 | int(d[2]) << 16 | int(d[1]) << 8 | int(d[0])
-        self.ebd_ok = (ebd == EBD_MAGIC)
-        for bank in range(numbank):
-            for mp in range(MP_PER_BANK):
-                o = bank * BANK_STRIDE + REC_STRIDE * (mp + 2)
-                idx = POINT_ORDER[bank * MP_PER_BANK + mp]
-                w = d[o:o + N_BINS * 4].reshape(N_BINS, 4).astype(np.uint32)
-                self.bins[idx] = (w[:, 0] | w[:, 1] << 8 | w[:, 2] << 16 | w[:, 3] << 24) & 0x3FFFF
-                self.noise[idx] = self._u(d, o + OFF_NOISE * 4) / 4.0
-                for k, (ro, ho, eo) in enumerate((
-                        (OFF_P1_RADIAL, OFF_P1_H, OFF_P1_ERR),
-                        (OFF_P2_RADIAL, OFF_P2_H, OFF_P2_ERR),
-                        (OFF_P3_RADIAL, OFF_P3_H, OFF_P3_ERR))):
-                    self.peaks[idx, k] = (self._u(d, o + ro * 4) / 4.0,
-                                          self._u(d, o + ho * 4) / 4.0,
-                                          d[o + eo * 4])
-                err = d[o + OFF_P1_ERR * 4]
-                self.z[idx] = 0.0 if err else self._u(d, o + OFF_P1_Z * 4) / 4.0
+        words = d[:numbank * BANK_STRIDE].view("<u4").reshape(numbank, -1, REC_STRIDE // 4)
+        self.ebd_ok = bool(words[0, 0, 0] == EBD_MAGIC)
+        mp = words[:, 2:]                         # line 0 is EBD, line 1 is unused
+        if numbank != BANKS_20M:
+            self.bins, self.noise, self.peaks, self.z = self._decode(mp)
+            self.power = self.other = None
+            return
+        low, high = self._decode(mp[0::2]), self._decode(mp[1::2])
+        use_high = self._prefer_high(low[3], high[3])
+
+        def pick(which, a, b):
+            return np.where(which.reshape((-1,) + (1,) * (a.ndim - 1)), a, b)
+
+        self.bins, self.noise, self.peaks, self.z = (
+            pick(use_high, h, l) for l, h in zip(low, high))
+        self.power = use_high.astype(np.uint8)
+        self.other = {name: pick(use_high, low[k], high[k])
+                      for name, k in (("bins", 0), ("peaks", 2), ("z", 3))}
 
     @staticmethod
-    def _u(d, o):
-        return int(d[o + 2]) << 16 | int(d[o + 1]) << 8 | int(d[o])
+    def _decode(mp):
+        """Words of (banks, 48) measurement points -> bins, noise, peaks, z by image position."""
+        order = POINT_ORDER[:mp.shape[0] * MP_PER_BANK]
+        mp = mp.reshape(-1, mp.shape[-1])
+        bins = np.zeros((N_POINTS, N_BINS), np.int64)
+        noise = np.zeros(N_POINTS)
+        peaks = np.zeros((N_POINTS, 3, 3))
+        z = np.zeros(N_POINTS)
+        bins[order] = mp[:, OFF_BINS:OFF_BINS + N_BINS] & 0x3FFFF
+        noise[order] = (mp[:, OFF_NOISE] & 0xFFFFFF) / 4.0
+        for k, (ro, ho, eo) in enumerate((
+                (OFF_P1_RADIAL, OFF_P1_H, OFF_P1_ERR),
+                (OFF_P2_RADIAL, OFF_P2_H, OFF_P2_ERR),
+                (OFF_P3_RADIAL, OFF_P3_H, OFF_P3_ERR))):
+            peaks[order, k, 0] = (mp[:, ro] & 0xFFFFFF) / 4.0
+            peaks[order, k, 1] = (mp[:, ho] & 0xFFFFFF) / 4.0
+            peaks[order, k, 2] = mp[:, eo] & 0xFF
+        z[order] = np.where(mp[:, OFF_P1_ERR] & 0xFF, 0, mp[:, OFF_P1_Z] & 0xFFFFFF) / 4.0
+        return bins, noise, peaks, z
+
+    @staticmethod
+    def _prefer_high(z_low, z_high):
+        """Sony's rule for 20M (make_hist_to_pcd): low power up to 2 m, high beyond.
+
+        High also wins where low saw nothing. If low is beyond 2 m but high is
+        not, low is kept. z is in mm, 0 for no return.
+        """
+        no_low = z_low == 0
+        return no_low | ((z_low > LOW_POWER_MAX_MM) & (z_high > LOW_POWER_MAX_MM))
+
+    def arrays(self):
+        """Everything a .b2 export keeps of this frame, by array name."""
+        out = {"bins": self.bins.astype(np.uint32), "peaks": self.peaks, "z": self.z}
+        if self.power is not None:
+            out["power"] = self.power
+            for name, a in self.other.items():
+                out[name + "_other"] = a.astype(np.uint32) if name == "bins" else a
+        return out
 
 
 REC_MAGIC = b"ASDT1REC"
@@ -453,6 +505,13 @@ def draw_map(surf, lay, z_mm, near_m, far_m, sel):
                 pygame.draw.rect(surf, FG, rect.inflate(4, 4), width=2, border_radius=4)
 
 
+def bin_zero(frame, sel, offsets):
+    """Bin at distance zero for a point; high-power points in 20M have their own."""
+    if frame.power is not None and frame.power[sel]:
+        return offsets.get("bin_offset_high", offsets["bin_offset"])
+    return offsets["bin_offset"]
+
+
 def draw_plot(surf, font, lay, frame, sel, mm_per_bin, logscale, nbins, bin0=BIN_ZERO_OFFSET):
     plot = lay.plot
     pygame.draw.rect(surf, (26, 26, 32), plot, border_radius=4)
@@ -512,6 +571,8 @@ def draw_plot(surf, font, lay, frame, sel, mm_per_bin, logscale, nbins, bin0=BIN
     r, c = divmod(sel, GRID)
     info = "point ({0},{1})  idx {2}   peak counts {3:.0f}   noise {4:.0f}".format(
         r, c, sel, b.max(), frame.noise[sel])
+    if frame.power is not None:
+        info += "   {0} power".format("high" if frame.power[sel] else "low")
     surf.blit(font.render(info, True, FG), (plot.x, plot.bottom + 44))
 
 
@@ -519,8 +580,9 @@ def main():
     ap = argparse.ArgumentParser(description="AS-DT1 full-waveform viewer")
     ap.add_argument("--node", default=None,
                     help="UVC node; on macOS the camera's unique ID (default: auto-detect)")
-    ap.add_argument("--flmode", default="30mstd", choices=sorted(BIN_NS),
-                    help="range mode the device is in (sets the bin interval)")
+    ap.add_argument("--flmode", default=None, choices=sorted(BIN_NS),
+                    help="range mode the device is in (sets the bin interval; "
+                         "default: 20m if the frames are 20M frames, else 30mstd)")
     ap.add_argument("--max-range", type=float, default=5.0)
     ap.add_argument("--no-imu", action="store_true",
                     help="do not capture IMU from the CDC port while recording")
@@ -538,9 +600,10 @@ def main():
                          "the background and delete the .rec once verified")
     ap.add_argument("--keep-rec", action="store_true",
                     help="with --convert, keep the raw .rec as well")
-    ap.add_argument("--bin-offset", type=float, default=BIN_ZERO_OFFSET,
-                    help="bin index that corresponds to distance 0 "
-                         "(default %(default)s, measured on this unit)")
+    ap.add_argument("--bin-offset", type=float, default=None,
+                    help="bin index that corresponds to distance 0 (default: {0}; in 20M "
+                         "{1} at low and {2} at high power; measured on this unit)".format(
+                             BIN_ZERO_OFFSET, *BIN_ZERO_OFFSET_20M))
     ap.add_argument("--interval", type=int, default=-5, choices=[0, -1, -2, -3, -4, -5],
                     help="UVC fsync exposure: 0=1000ms, -1=500, -2=250, -3=125, "
                          "-4=62.5, -5=31.25ms (default -5, i.e. the fastest)")
@@ -551,21 +614,32 @@ def main():
         sys.exit("No AS-DT1 UVC node. Switch to HIST mode first:\n"
                  "  uv run python viewer/asdt1_mode.py hist")
 
-    mm_per_bin = BIN_NS[args.flmode] * C_MM_PER_NS / 2.0
-
     args.cdc_port = args.cdc_port or find_cdc_port() or "/dev/ttyACM0"
     # A fresh HIST boot free-runs at 500 ms/frame; opening the stream sets the
     # measurement interval (see "Setting the Frame Rate using the UVC Protocol").
     cap = open_capture(node, args.interval, args.cdc_port)
     height = cap.height
-    numbank = 24 if height == 504 else (6 if height == 126 else 12)
+    numbank = BANKS_20M if height == 504 else (6 if height == 126 else 12)
     if cap.width * height * 2 != numbank * BANK_STRIDE:
         cap.release()
         sys.exit("{0}x{1} frames do not hold a whole measurement; the device needs "
                  "flbank 1".format(cap.width, height))
+    is_20m = numbank == BANKS_20M
+    if args.flmode is None:
+        args.flmode = "20m" if is_20m else "30mstd"
+    elif (args.flmode == "20m") != is_20m:
+        cap.release()
+        sys.exit("--flmode {0} does not match the device: it is {1}in 20M mode".format(
+            args.flmode, "" if is_20m else "not "))
+    offsets = {"bin_offset": BIN_ZERO_OFFSET}
+    if is_20m:
+        offsets = dict(zip(("bin_offset", "bin_offset_high"), BIN_ZERO_OFFSET_20M))
+    if args.bin_offset is not None:
+        offsets = dict.fromkeys(offsets, args.bin_offset)
+    mm_per_bin = BIN_NS[args.flmode] * C_MM_PER_NS / 2.0
     print("node {0}  {1}x{2}  banks={3}  {4:.1f} mm/bin  bin0={5}  interval {6}ms".format(
         node, cap.width, height, numbank, mm_per_bin,
-        args.bin_offset, INTERVAL_MS[args.interval]))
+        "/".join(str(v) for v in offsets.values()), INTERVAL_MS[args.interval]))
 
     pygame.init()
     screen = pygame.display.set_mode((WIN_W, WIN_H), pygame.RESIZABLE)
@@ -585,7 +659,7 @@ def main():
         name = time.strftime("asdt1_%Y%m%d_%H%M%S.rec")
         path = os.path.join(args.record_dir, name)
         meta = {"node": node, "banks": numbank, "mm_per_bin": round(mm_per_bin, 3),
-                "bin_offset": args.bin_offset, "flmode": args.flmode,
+                "bins_start_word": OFF_BINS, "flmode": args.flmode, **offsets,
                 "interval_ms": INTERVAL_MS[args.interval], "frame_bytes": numbank * BANK_STRIDE,
                 "imu": not args.no_imu, "cdc_port": args.cdc_port,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
@@ -725,11 +799,11 @@ def main():
             nbins = int(round(bin_sl.value))
             # label shows both the bin count and the distance that window spans
             bin_sl.fmt = "{0}: {1:.0f} bins = 0 - %.1f m" % (
-                (nbins - args.bin_offset) * mm_per_bin / 1000.0)
+                (nbins - bin_zero(frame, sel, offsets)) * mm_per_bin / 1000.0)
             screen.fill(BG)
             draw_map(screen, lay, frame.z, near_sl.value, far_sl.value, sel)
             draw_plot(screen, font, lay, frame, sel, mm_per_bin, logscale, nbins,
-                      args.bin_offset)
+                      bin_zero(frame, sel, offsets))
             near_sl.draw(screen, font)
             far_sl.draw(screen, font)
             bin_sl.draw(screen, font)

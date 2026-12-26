@@ -31,6 +31,11 @@ def load_meta(path):
         info = ast.literal_eval(meta["meta"])
     except Exception:
         info = {}
+    if "bin_offset" in info and "bins_start_word" not in info:
+        # Recorded when the decoder counted bins from the unused word 0, which
+        # made every index, and so the offset, one higher.
+        info["bin_offset"] = round(info["bin_offset"] - V.OFF_BINS, 3)
+        info["bins_start_word"] = V.OFF_BINS
     return meta, info, gen
 
 
@@ -90,7 +95,7 @@ def _grow_array(out, name, sample):
 
 
 def cmd_b2nd(path, out, max_frames=0):
-    """Decode to a Blosc2 directory holding bins/peaks/z/t/imu.
+    """Decode to a Blosc2 directory holding HistFrame.arrays(), t and imu.
 
     Frames are appended as they decode, so memory stays flat no matter how
     long the recording is, and any frame can later be read without
@@ -104,7 +109,7 @@ def cmd_b2nd(path, out, max_frames=0):
         shutil.rmtree(out)
     os.makedirs(out)
 
-    bins = peaks = zs = None
+    grown = {}
     times, imu = [], []
     i = 0
     for ts, buf, tag in gen:
@@ -115,17 +120,14 @@ def cmd_b2nd(path, out, max_frames=0):
             break
         i += 1
         frame.update(np.frombuffer(buf, dtype=np.uint8).ravel(), banks)
-        b = frame.bins.astype(np.uint32)
-        if bins is None:
-            bins = _grow_array(out, "bins", b)
-            peaks = _grow_array(out, "peaks", frame.peaks)
-            zs = _grow_array(out, "z", frame.z)
-        for arr, val in ((bins, b), (peaks, frame.peaks), (zs, frame.z)):
-            arr.resize((i,) + val.shape)
-            arr[i - 1] = val
+        for name, val in frame.arrays().items():
+            if name not in grown:
+                grown[name] = _grow_array(out, name, val)
+            grown[name].resize((i,) + val.shape)
+            grown[name][i - 1] = val
         times.append(ts)
 
-    if bins is None:
+    if not grown:
         sys.exit("no frames in {0}".format(path))
 
     imu_a = np.array(imu, dtype=np.float64) if imu else np.zeros((0, 9))
@@ -137,6 +139,7 @@ def cmd_b2nd(path, out, max_frames=0):
     meta = dict(info)
     meta.update(frames=i, mm_per_bin=info.get("mm_per_bin", 250.327),
                 bin_offset=info.get("bin_offset", V.BIN_ZERO_OFFSET),
+                bins_start_word=V.OFF_BINS,
                 source=os.path.basename(path))
     with open(os.path.join(out, "meta.json"), "w") as fh:
         json.dump(meta, fh, indent=2, sort_keys=True)
@@ -144,8 +147,11 @@ def cmd_b2nd(path, out, max_frames=0):
     size = sum(os.path.getsize(os.path.join(dp, f))
                for dp, _, fs in os.walk(out) for f in fs)
     print("{0} frames -> {1} ({2:.1f} MB)".format(i, out, size / 1e6))
-    print("  bins  {0}  uint32 photon counts".format(bins.shape))
-    print("  peaks {0}  [frame][point][peak][radial_mm, height, err]".format(peaks.shape))
+    print("  bins  {0}  uint32 photon counts".format(grown["bins"].shape))
+    print("  peaks {0}  [frame][point][peak][radial_mm, height, err]".format(grown["peaks"].shape))
+    if "power" in grown:
+        print("  power {0}  0 low, 1 high; *_other holds the measurement not chosen".format(
+            grown["power"].shape))
     if imu:
         print("  imu   {0}  [hdr, ax,ay,az, gx,gy,gz, temp, ts]".format(imu_a.shape))
     return out
@@ -157,13 +163,13 @@ def verify_b2nd(rec_path, out):
     The export is a lossy-by-omission view of the recording: it keeps the
     decoded arrays, not the raw bytes. Deleting the source is therefore only
     safe once the decode has been shown to round-trip, so this checks all of
-    bins/peaks/z/t/imu rather than sampling.
+    the arrays rather than sampling.
     """
     meta, a = open_b2nd(out)
     _, info, gen = load_meta(rec_path)
     banks = info.get("banks", 12)
     frame = V.HistFrame()
-    bins, peaks, zs, ts_a = a["bins"], a["peaks"], a["z"], a["t"][:]
+    ts_a = a["t"][:]
     i = 0
     imu = []
     for ts, buf, tag in gen:
@@ -173,10 +179,9 @@ def verify_b2nd(rec_path, out):
         if i >= len(ts_a):
             break
         frame.update(np.frombuffer(buf, dtype=np.uint8).ravel(), banks)
-        if not (np.array_equal(bins[i], frame.bins.astype(np.uint32))
-                and np.array_equal(peaks[i], frame.peaks)
-                and np.array_equal(zs[i], frame.z)
-                and ts_a[i] == ts):
+        if ts_a[i] != ts or not all(
+                name in a and np.array_equal(a[name][i], val)
+                for name, val in frame.arrays().items()):
             return False, "frame {0} differs".format(i)
         i += 1
     if i != len(ts_a):
@@ -192,7 +197,8 @@ def open_b2nd(path):
     with open(os.path.join(path, "meta.json")) as fh:
         meta = json.load(fh)
     arrs = {}
-    for name in ("bins", "peaks", "z", "t", "imu"):
+    for name in ("bins", "peaks", "z", "t", "imu",
+                 "power", "bins_other", "peaks_other", "z_other"):    # 20M only
         p = os.path.join(path, name + ".b2nd")
         if os.path.exists(p):
             arrs[name] = blosc2.open(p)
@@ -203,7 +209,7 @@ def cmd_play(path, loop, fps):
     _, info, gen = load_meta(path)
     banks = info.get("banks", 12)
     mm_per_bin = info.get("mm_per_bin", 250.327)
-    bin0 = info.get("bin_offset", V.BIN_ZERO_OFFSET)
+    info.setdefault("bin_offset", V.BIN_ZERO_OFFSET)
     frames = [buf for _, buf, tag in gen if tag == b"FRM\x00"]
     if not frames:
         sys.exit("no frames in {0}".format(path))
@@ -268,6 +274,7 @@ def cmd_play(path, loop, fps):
 
         frame.update(np.frombuffer(frames[idx], dtype=np.uint8).ravel(), banks)
         nbins = int(round(bin_sl.value))
+        bin0 = V.bin_zero(frame, sel, info)
         bin_sl.fmt = "{0}: {1:.0f} bins = 0 - %.1f m" % ((nbins - bin0) * mm_per_bin / 1000.0)
 
         screen.fill(V.BG)

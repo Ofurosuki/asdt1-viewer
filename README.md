@@ -4,15 +4,18 @@ View, record and replay the Sony AS-DT1 LiDAR depth sensor, including its full
 waveform: a 144-bin time-of-flight histogram for each of 576 points, at 30 fps.
 Runs on Linux and macOS.
 
-[Quick start](#quick-start) · [Setup](#setup) · [Scan pattern](#scan-pattern) ·
+[Quick start](#quick-start) · [Scan pattern](#scan-pattern) ·
 [Specifications](#specifications) · [Range](#range) · [IMU](#imu) ·
 [More documentation](#more-documentation)
 
 ## Quick start
 
-Do the [Setup](#setup) first, then plug the sensor in over USB.
+Install [uv](https://docs.astral.sh/uv/), plug the sensor in over USB, and run:
 
 ```bash
+# 0. Install the dependencies (first time only)
+uv sync
+
 # 1. Put the sensor in full-waveform mode (does nothing if it already is)
 uv run python viewer/asdt1_mode.py hist
 
@@ -31,25 +34,15 @@ What to add to step 2:
 | `--convert` | `.b2`: Blosc2 arrays for analysis, ~4x smaller. **The `.rec` is deleted** once verified, and a `.b2` cannot be played back |
 | `--convert --keep-rec` | both |
 
+If the sensor cannot be opened:
+
+- **Linux:** add yourself to the `dialout` group, and to `video` if the video
+  device is refused too.
+- **macOS:** allow camera access for the terminal app; see
+  [docs/macos.md](docs/macos.md).
+
 Everything else, including the point cloud viewer and reading a `.b2` from
 Python, is in [docs/usage.md](docs/usage.md).
-
-## Setup
-
-1. **Install the dependencies** with [uv](https://docs.astral.sh/uv/):
-
-   ```bash
-   uv sync
-   ```
-
-2. **Allow access to the sensor.**
-   - Linux: add yourself to the `dialout` group for the serial port. The video
-     device is normally granted to the logged-in user; if not, add `video` too.
-   - macOS: accept the camera prompt on the first run. If it was refused, see
-     [docs/macos.md](docs/macos.md).
-
-Sony's SDK does not need to be installed. The two files used from it are in
-[viewer/sony_sdk](viewer/sony_sdk), under Sony's MIT License.
 
 ## Scan pattern
 
@@ -100,8 +93,7 @@ The indoor figure is for `40M` at up to 1,000 lx, the outdoor one for `30M15F` a
 up to 40,000 lx. The histogram starts about 1 m before distance zero in `30MSTD`, so
 it reaches that much less far than its length.
 
-This repository has only been used in `30MSTD`. The waveform viewer cannot decode
-`20M`, which sends 24 banks per frame. See
+`30MSTD` and `20M` have been tried with this repository, the others have not. See
 [range modes](docs/usage.md#range-modes) for how to switch.
 
 ## IMU
@@ -142,8 +134,11 @@ needed.
 | [docs/data-format.md](docs/data-format.md) | `.b2` and `.rec` files, raw frame layout, bank and row order, bin-to-distance conversion |
 | [docs/macos.md](docs/macos.md) | Camera permission and what differs from Linux |
 
+Sony's SDK does not need to be installed. The two files used from it are in
+[viewer/sony_sdk](viewer/sony_sdk), under Sony's MIT License.
+
 Specifications are from Sony's
 [AS-DT1 catalogue, June 2026](https://www.sony.jp/lidar-depth-sensor/download/pdf/AS-DT1_catalog_202606.pdf)
 (Japanese) and the API manual in
 [Sony's SDK](https://www.image-sensing-solutions.eu/general-software-downloads.html), unless marked as measured. Measured
-values are from one unit in `30MSTD`.
+values are from one unit, in `30MSTD` unless noted.

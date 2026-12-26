@@ -40,12 +40,18 @@ The range modes are listed in the [README](../README.md#range). To change it, se
 `flmode <mode>` and then `reboot` over the serial port; `asdt1_mode.py --show`
 reports the current one.
 
-Then pass the same mode to the waveform viewer as `--flmode`, or the distance axis
-will be wrong. The viewer does not read the mode from the device.
+The waveform viewer recognises `20m` from the frame size and otherwise assumes
+`30mstd`. In `40m`, pass `--flmode 40m`, or the distance axis will be wrong.
+`30m15f` and `30m30f` have the same bins as `30mstd`.
 
-Only `30mstd` has been used here. `20m` does not work in the waveform viewer: that
-mode measures every point twice, at low and high laser power, and the decoder has
-no place for the 24 banks it sends.
+`30mstd` and `20m` have been tried here, the others have not.
+
+### 20M
+
+This mode measures every point twice, at low and then at high laser power. The
+viewer shows one of the two for each point, chosen by Sony's rule: low power up to
+2 m, high power beyond or where low saw nothing. The line under the plot says
+which. An export keeps [both](data-format.md#20m-exports).
 
 ## Waveform viewer (HIST mode)
 
@@ -70,7 +76,7 @@ Keys: click select, `l` log scale, `a` auto-range, `r` record, `q` quit.
 | Option | Meaning |
 |---|---|
 | `--node` | video device, if auto-detection picks the wrong one |
-| `--flmode` | range mode the device is in (default `30mstd`) |
+| `--flmode` | [range mode](#range-modes) the device is in, needed for `40m` |
 | `--max-range` | upper limit of the depth sliders, in m |
 | `--interval` | measurement interval, below |
 | `--bin-offset` | bin that corresponds to distance zero; see [bin to distance](data-format.md#bin-to-distance) |

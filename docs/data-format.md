@@ -18,7 +18,7 @@ A directory of [Blosc2](https://www.blosc.org/) arrays, written by `--convert` o
 
 | File | Shape | Contents |
 |---|---|---|
-| `bins.b2nd` | `(frames, 576, 144)` | photon counts, uint32; [index 0 is always 0](#bin-numbering) |
+| `bins.b2nd` | `(frames, 576, 144)` | photon counts, uint32, for the manual's bins 0–143 ([older files differ](#older-files)) |
 | `peaks.b2nd` | `(frames, 576, 3, 3)` | `[radial_mm, height, err]` per peak, strongest first; `err` 0 is valid |
 | `z.b2nd` | `(frames, 576)` | Z of the 1st peak in mm, 0 if invalid |
 | `t.b2nd` | `(frames,)` | host time of the frame, in s from the start of the recording |
@@ -26,6 +26,32 @@ A directory of [Blosc2](https://www.blosc.org/) arrays, written by `--convert` o
 | `meta.json` | | `mm_per_bin`, `bin_offset`, the frame count and the capture settings |
 
 Points are ordered `row * 24 + col` from the top left, as seen from the sensor.
+
+### 20M exports
+
+In 20M every point is measured twice, at low and at high laser power. `bins`,
+`peaks` and `z` hold the one chosen for each point (see
+[usage](usage.md#20m)), and the export has four more arrays:
+
+| File | Shape | Contents |
+|---|---|---|
+| `power.b2nd` | `(frames, 576)` | which one was chosen: 0 low, 1 high |
+| `bins_other.b2nd`, `peaks_other.b2nd`, `z_other.b2nd` | as `bins`, `peaks`, `z` | the one not chosen |
+
+So the low-power histograms are `np.where(power[..., None] == 0, bins, bins_other)`.
+The two powers have different [bin offsets](#bin-to-distance).
+
+### Older files
+
+Exports made before 27 December 2026 are shifted by one bin: `bins[..., 0]` is
+always 0, `bins[..., i]` is the manual's bin `i - 1`, and bin 143 is missing. Their
+`bin_offset` is shifted too, so `meta["bin_offset"]` gives the right distance for
+old and new files alike. New files have `bins_start_word` in `meta.json`, old ones
+do not.
+
+Older `.rec` files are complete. Converting one again gives a new, unshifted `.b2`.
+
+### Storage
 
 Arrays are chunked one frame per chunk, so reading a single frame touches only
 that frame. Frames are written as they decode, so memory stays flat and there is
@@ -82,11 +108,12 @@ only sends data while the sensor is measuring, one block per frame.
 ## Bin to distance
 
 ```
-distance_mm = (bin - 5.07) * mm_per_bin
+distance_mm = (bin - bin_offset) * mm_per_bin
 ```
 
-`bin` is the index into the `bins` array, and the result is distance along the
-beam, not Z. `mm_per_bin` is the bin interval times
+Both values are in `meta.json`. The result is distance along the beam, not Z.
+`bin_offset` is 4.07. In 20M it is 3.78 for points measured at low power, and
+points at high power (`power` 1) use `bin_offset_high`, 3.16. `mm_per_bin` is the bin interval times
 `c/2` and depends on the range mode (p.29):
 
 | Range mode | Bin interval | Distance per bin |
@@ -95,36 +122,32 @@ beam, not Z. `mm_per_bin` is the bin interval times
 | 40M | 2.22 ns | 332.8 mm |
 | 20M | 1.11 ns | 166.4 mm |
 
-### Bin numbering
-
-The array index is one more than the bin number in Sony's manual. Each record
-starts with an unused word, and the decoder reads 144 words from there, so
-`bins[..., 0]` is always 0, `bins[..., i]` is the manual's bin `i - 1`, and the
-manual's last bin, 143, is not in the `.b2`. It is still in the `.rec`.
-
-The offset 5.07 was measured with the same index, so distances come out right. In
-the manual's numbering it is 4.07.
-
 ### The bin-zero offset
 
-Index 0 is **not** distance zero. The histogram starts before the ranging origin,
-so placing a marker at `radial / mm_per_bin` lands it ~5 bins (~1.27 m) short of
+Bin 0 is **not** distance zero. The histogram starts before the ranging origin,
+so placing a marker at `radial / mm_per_bin` lands it ~4 bins (~1.02 m) short of
 the pulse it describes. Measured on this unit against the sensor's own radial
 field, over 1830 strong near-field returns:
 
 ```
-offset = 5.067 bins, std 0.085      (documented slope held fixed)
-free fit: 243.1 mm/bin, zero crossing at bin 4.98
+offset = 4.067 bins, std 0.085      (documented slope held fixed)
+free fit: 243.1 mm/bin, zero crossing at bin 3.98
 ```
 
-Two independent methods agree on ~5.0 bins, and the fitted slope is within 3% of
+Two independent methods agree on ~4.0 bins, and the fitted slope is within 3% of
 the documented 250.33 mm/bin, so the interval in the manual is right and the
 discrepancy is purely this start offset. The viewer applies it to both the x-axis
 and the marker positions, which is why the axis starts slightly negative.
 
-The manual does not document the constant. It was measured here in 30MSTD, so
-treat it as calibrated for this unit and adjust with `--bin-offset` if your device
-or range mode differs.
+The offset grows slightly with distance: in a later recording it was 4.08 below
+2 m and 4.24 at 3 m, a difference of 4 cm.
+
+In 20M the same comparison gives 3.78 at low power (returns within 2 m) and 3.16
+at high power (returns from 2 to 4.6 m), each with a std of about 0.1. Using one
+for the other would be off by 10 cm.
+
+The manual does not document these constants, so treat them as calibrated for this
+unit and adjust with `--bin-offset` if your device or range mode differs.
 
 ### Where the peak markers come from
 
@@ -188,7 +211,8 @@ order (p.11):
 | Rows | 0, 2 | 12, 14 | 4, 6 | 16, 18 | 8, 10 | 20, 22 | 1, 3 | 13, 15 | 5, 7 | 17, 19 | 9, 11 | 21, 23 |
 
 In 30MSTD the banks start 2.44 ms apart, measured from the bank timestamps, so a
-frame takes about 30 ms. 30M30F measures only banks 0 to 5.
+frame takes about 30 ms. 30M30F measures only banks 0 to 5. 20M sends 24 banks,
+each of these 12 at low and then at high power, 1.15 ms apart.
 
 In code, `POINT_ORDER[bank * 48 + i]` in `viewer/asdt1_waveform_viewer.py` gives
 the position in the 24x24 image. It is the same table as `_MPDATATBL` in Sony's
