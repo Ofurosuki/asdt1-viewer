@@ -5,9 +5,12 @@ __pycache__/
 
 # Vendor material, not ours to redistribute:
 # the Sony AS-DT1 SDK (77 MB) and the prebuilt 2.0.0 viewer binaries (150 MB).
-# See README for where to put the SDK.
+# The two files used from the SDK are in viewer/sony_sdk, under its MIT License.
 SDK_for_AS-DT1_Ver1.01/
 asdt1_viewer_2.0.0/
 
 # Research notes, not for publication.
 FULLWAVEFORM_SLAM.md
+
+# Written by tests/windows_probe.py
+probe_*.rec
