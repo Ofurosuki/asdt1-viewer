@@ -76,6 +76,28 @@ def find_uvc_node():
     return None
 
 
+def set_interval(port, ms):
+    """Set the measurement interval over CDC.
+
+    The UVC exposure control is the documented way to do this, but on Linux
+    OpenCV's CAP_PROP_EXPOSURE silently does nothing here: set() returns True
+    and the value reads back 0.0 whatever is written, and the device keeps its
+    previous rate. Writing "fsync <ms>" on the CDC port is what actually takes,
+    on both platforms, so both use it.
+    """
+    try:
+        import serial
+        with serial.Serial(port or find_cdc_port(), 0, timeout=0.3) as ser:
+            read_until_quiet(ser)
+            ser.write("fsync {0:g}\r".format(ms).encode())
+            reply = read_until_quiet(ser, quiet=0.2)
+        if b"fsync" not in reply or b"err" in reply or b"illegal" in reply:
+            raise RuntimeError("unexpected reply {0!r}".format(reply[:60]))
+    except Exception as exc:
+        print("could not set the measurement interval over CDC ({0}); "
+              "using the rate the device is already at".format(exc))
+
+
 def open_capture(node, interval, cdc_port=None):
     """Open the HIST stream at the given --interval setting.
 
@@ -85,11 +107,22 @@ def open_capture(node, interval, cdc_port=None):
     """
     if IS_MAC:
         return AVFCapture(node, interval, cdc_port)
-    return V4L2Capture(node, interval)
+    return V4L2Capture(node, interval, cdc_port)
 
 
 class V4L2Capture:
-    def __init__(self, node, interval):
+    """HIST stream on Linux, read on its own thread.
+
+    Reading inline in the draw loop loses frames: a slow paint -- resizing the
+    window, say -- delays the next read past the 31.25 ms the sensor allows,
+    and the frame is gone. Measured while dragging the window, that cost 3
+    frames in 171. macOS does not have the problem because AVFoundation
+    delivers on its own queue, so this gives Linux the same shape: the thread
+    reads as fast as the device produces and hands recording off itself, and
+    the draw loop takes whatever frame is current.
+    """
+
+    def __init__(self, node, interval, cdc_port=None):
         import cv2
         self.recorder = None
         self._cap = cv2.VideoCapture(node, cv2.CAP_V4L2)
@@ -97,23 +130,47 @@ class V4L2Capture:
             sys.exit("could not open {0}".format(node))
         self._cap.set(cv2.CAP_PROP_FORMAT, -1)
         self._cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
-        self._cap.set(cv2.CAP_PROP_EXPOSURE, interval)
         self.width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        set_interval(cdc_port, INTERVAL_MS[interval])
+
+        self._lock = threading.Lock()
+        self._frame = None
+        self._fresh = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        want = self.width * self.height * 2
+        while not self._stop.is_set():
+            ok, raw = self._cap.read()
+            if not ok:
+                continue
+            d = np.frombuffer(raw, dtype=np.uint8).ravel()
+            if d.size < want:
+                continue
+            # Hand to the recorder here, not in read(): every frame must be
+            # recorded, even the ones the draw loop is too busy to collect.
+            # tobytes() copies, which matters because OpenCV reuses the buffer.
+            rec = self.recorder
+            if rec is not None:
+                rec.add(d.tobytes())
+            with self._lock:
+                self._frame = d
+                self._fresh = True
 
     def read(self):
-        ok, raw = self._cap.read()
-        if not ok:
-            return False, None
-        d = np.frombuffer(raw, dtype=np.uint8).ravel()
-        if d.size < self.width * self.height * 2:
-            return False, None
-        if self.recorder is not None:
-            # copy: the capture buffer is reused by the next read
-            self.recorder.add(d.tobytes())
-        return True, d
+        """Return the newest frame, or (False, None) if none is new."""
+        with self._lock:
+            if not self._fresh:
+                return False, None
+            self._fresh = False
+            return True, self._frame
 
     def release(self):
+        self._stop.set()
+        self._thread.join(timeout=2.0)
         self._cap.release()
 
 
@@ -217,7 +274,7 @@ class AVFCapture:
         self._session.addOutput_(out)
         self._session.commitConfiguration()
         self._session.startRunning()
-        self._set_interval(cdc_port, INTERVAL_MS[interval])
+        set_interval(cdc_port, INTERVAL_MS[interval])
         self._settle(INTERVAL_MS[interval])
 
     def _settle(self, ms):
@@ -232,20 +289,6 @@ class AVFCapture:
             if not self._cond.wait_for(lambda: self._count >= seen + 2,
                                        timeout=4 * ms / 1000.0 + 3.0):
                 print("the AS-DT1 is not sending frames; try replugging it")
-
-    @staticmethod
-    def _set_interval(port, ms):
-        try:
-            import serial
-            with serial.Serial(port or find_cdc_port(), 0, timeout=0.3) as ser:
-                read_until_quiet(ser)
-                ser.write("fsync {0:g}\r".format(ms).encode())
-                reply = read_until_quiet(ser, quiet=0.2)
-            if b"fsync" not in reply or b"err" in reply or b"illegal" in reply:
-                raise RuntimeError("unexpected reply {0!r}".format(reply[:60]))
-        except Exception as exc:
-            print("could not set the measurement interval over CDC ({0}); "
-                  "using the rate the device is already at".format(exc))
 
     def _on_sample(self, sample):
         try:
