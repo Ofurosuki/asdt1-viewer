@@ -737,7 +737,10 @@ def main():
     bin_sl = Slider(*lay.sl_bin, 8, N_BINS, N_BINS, "range", fmt="{0}: {1:.0f} bins")
 
     def relayout(w, h):
-        lay2 = Layout(max(w, MIN_W), max(h, MIN_H))
+        # Clamp to the window we actually have. MIN_W/MIN_H used to be forced
+        # on the window itself; now that the compositor owns the size, a
+        # smaller window has to render smaller rather than overflow it.
+        lay2 = Layout(w, h)
         near_sl.place(*lay2.sl_near)
         far_sl.place(*lay2.sl_far)
         bin_sl.place(*lay2.sl_bin)
@@ -750,9 +753,14 @@ def main():
                 if ev.type == pygame.QUIT:
                     running = False
                 elif ev.type == pygame.VIDEORESIZE:
-                    w, h = max(ev.w, MIN_W), max(ev.h, MIN_H)
-                    screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
-                    lay = relayout(w, h)
+                    # Lay out to the size the window actually took, and do not
+                    # call set_mode() to impose one. Under XWayland that fights
+                    # the compositor: set_mode() re-asserts a size while the
+                    # drag is still going, which cancels it out and pins the
+                    # window near its old size. Layout clamps its own geometry,
+                    # so a window below MIN_W/MIN_H degrades rather than breaks.
+                    screen = pygame.display.get_surface()
+                    lay = relayout(*screen.get_size())
                 elif ev.type == pygame.KEYDOWN:
                     if ev.key in (pygame.K_ESCAPE, pygame.K_q):
                         running = False

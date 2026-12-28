@@ -233,7 +233,7 @@ def cmd_play(path, loop, fps):
                       fmt="{0}: {1:.0f} bins")
 
     def relayout(w, h):
-        l2 = V.Layout(max(w, V.MIN_W), max(h, V.MIN_H))
+        l2 = V.Layout(w, h)
         near_sl.place(*l2.sl_near)
         far_sl.place(*l2.sl_far)
         bin_sl.place(*l2.sl_bin)
@@ -245,9 +245,10 @@ def cmd_play(path, loop, fps):
             if ev.type == pygame.QUIT:
                 running = False
             elif ev.type == pygame.VIDEORESIZE:
-                w, h = max(ev.w, V.MIN_W), max(ev.h, V.MIN_H)
-                screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
-                lay = relayout(w, h)
+                # See the viewer: calling set_mode() here fights the
+                # compositor under XWayland and pins the window.
+                screen = pygame.display.get_surface()
+                lay = relayout(*screen.get_size())
             elif ev.type == pygame.KEYDOWN:
                 if ev.key in (pygame.K_ESCAPE, pygame.K_q):
                     running = False
